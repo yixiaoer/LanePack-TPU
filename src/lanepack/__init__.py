@@ -1,0 +1,74 @@
+"""LanePack: Hardware-Aware Lossless Tensor Compression for TPUs.
+
+Unified package exposing the verified TPU v4-8 silicon codecs and Megacore Pallas kernels:
+  - `f12`:   LanePack-F12 fixed 12-bit interleaved VREG codec (`3.50 cyc/VREG` v2 bit-aligned, `4.00/4.14 cyc/VREG` v1)
+             + VecHash zero-CPU online encoder
+  - `hz`:    LanePack-HZ224 / LanePack-HZ24 zero-LUT channel-shifted hierarchical codec + Zero-Mantissa Omission
+             + Megacore 1,024-stream parallel on-TPU online encoder (`37-41 GB/s`)
+  - `gemm`:  LanePack-GEMM Megacore 2-TC persistent fused `RMSNorm + Gate/Up + GeGLU + Down` MLP
+             (auto zero-spill `vmem_acc`, 28-op bit-aligned `LanePack-F12 v2`, and `v4` In-Register `VecHash`)
+  - `kv`:    LanePack-KV v1/v2 100% on-TPU online lossless BF16 KV cache (up to `192 GB/s` via 2-slot VecHash)
+             + LanePack-Attention v1/v2 dual-MXU FlashDecode (beats hand-written BF16 FlashDecode by `1.20x`, with optional `return_lse` for autoregressive tail merge)
+"""
+
+from .f12 import (
+    F12EncodedMatrix,
+    build_vechash_online_encoder,
+    decode_f12_cpu,
+    encode_f12_cpu,
+    encode_f12_k_grouped,
+    encode_f12_k_grouped_vechash,
+)
+from .hz import (
+    HZEncodedTensor,
+    audit_hz_compression,
+    build_hz_online_encoder_tpu,
+    decode_hz_cpu,
+    encode_hz_cpu,
+    verify_hz_online_roundtrip,
+)
+from .gemm import (
+    FusedMLPStack,
+    StackedF12Weights,
+    build_fused_mlp_kernel,
+    encode_fused_mlp_layer,
+    stack_f12_weights,
+)
+from .kv import (
+    build_lanepack_flash_decode,
+    build_lanepack_flash_decode_d512,
+    build_lanepack_flash_decode_v2,
+    build_lanepack_flash_decode_v2_d512,
+    build_online_kv_compressor,
+    build_online_kv_decompressor,
+    build_vechash_kv_v2_compressor,
+    build_vechash_kv_v2_decompressor,
+)
+
+__all__ = [
+    "F12EncodedMatrix",
+    "build_vechash_online_encoder",
+    "decode_f12_cpu",
+    "encode_f12_cpu",
+    "encode_f12_k_grouped",
+    "encode_f12_k_grouped_vechash",
+    "HZEncodedTensor",
+    "audit_hz_compression",
+    "build_hz_online_encoder_tpu",
+    "decode_hz_cpu",
+    "encode_hz_cpu",
+    "verify_hz_online_roundtrip",
+    "FusedMLPStack",
+    "StackedF12Weights",
+    "build_fused_mlp_kernel",
+    "encode_fused_mlp_layer",
+    "stack_f12_weights",
+    "build_lanepack_flash_decode",
+    "build_lanepack_flash_decode_d512",
+    "build_lanepack_flash_decode_v2",
+    "build_lanepack_flash_decode_v2_d512",
+    "build_online_kv_compressor",
+    "build_online_kv_decompressor",
+    "build_vechash_kv_v2_compressor",
+    "build_vechash_kv_v2_decompressor",
+]

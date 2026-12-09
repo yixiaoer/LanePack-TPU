@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lanepack"
+version = "0.1.0"
+description = "LanePack: Hardware-aware lossless BF16 tensor compression, fused computation, and communication acceleration on Google TPUs."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+authors = [
+    {name = "LanePack Authors"},
+]
+keywords = [
+    "tpu",
+    "jax",
+    "pallas",
+    "lossless-compression",
+    "bfloat16",
+    "llm-inference",
+    "flash-decoding",
+    "grpo",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy>=1.24",
+    "jax>=0.5",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.urls]
+Homepage = "https://github.com/yixiaoer/LanePack-TPU"
+Repository = "https://github.com/yixiaoer/LanePack-TPU"
+Issues = "https://github.com/yixiaoer/LanePack-TPU/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["lanepack*"]
