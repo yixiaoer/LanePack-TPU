@@ -28,14 +28,16 @@ jobs:
           pip install -e ".[dev]"
 
       - name: Check Python syntax
-        run: python -m compileall -q src tests examples
+        run: python -m compileall -q src tests examples benchmarks
 
-      - name: Run pure-CPU bit-exact codec tests
+      - name: Run pure-CPU bit-exact & exhaustive BF16 tests
         env:
           JAX_PLATFORMS: cpu
         run: python tests/test_lanepack_cpu.py
 
-      - name: Run quickstart example on CPU
+      - name: Run quickstart & streaming checkpoint examples on CPU
         env:
           JAX_PLATFORMS: cpu
-        run: python examples/quickstart_cpu_and_tpu.py
+        run: |
+          python examples/quickstart_cpu_and_tpu.py
+          python examples/real_checkpoint_end2end.py --synthetic

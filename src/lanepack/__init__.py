@@ -22,9 +22,13 @@ from .f12 import (
 from .hz import (
     HZEncodedTensor,
     audit_hz_compression,
+    build_hz224_decoder_tpu,
     build_hz_online_encoder_tpu,
     decode_hz_cpu,
+    encode_hz224_tpu_shard,
     encode_hz_cpu,
+    hz224_decoder_args,
+    unpack_hz224_tpu_output,
     verify_hz_online_roundtrip,
 )
 from .gemm import (
@@ -43,6 +47,7 @@ from .kv import (
     build_online_kv_decompressor,
     build_vechash_kv_v2_compressor,
     build_vechash_kv_v2_decompressor,
+    pack_kv_base_exps,
 )
 
 __all__ = [
@@ -54,9 +59,13 @@ __all__ = [
     "encode_f12_k_grouped_vechash",
     "HZEncodedTensor",
     "audit_hz_compression",
+    "build_hz224_decoder_tpu",
     "build_hz_online_encoder_tpu",
     "decode_hz_cpu",
+    "encode_hz224_tpu_shard",
     "encode_hz_cpu",
+    "hz224_decoder_args",
+    "unpack_hz224_tpu_output",
     "verify_hz_online_roundtrip",
     "FusedMLPStack",
     "StackedF12Weights",
@@ -71,4 +80,5 @@ __all__ = [
     "build_online_kv_decompressor",
     "build_vechash_kv_v2_compressor",
     "build_vechash_kv_v2_decompressor",
+    "pack_kv_base_exps",
 ]

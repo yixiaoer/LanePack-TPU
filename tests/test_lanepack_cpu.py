@@ -127,8 +127,31 @@ def test_hz_dense_and_zmo_cpu() -> None:
     )
 
 
+def test_exhaustive_all_65536_bf16_patterns() -> None:
+    """Verify 100% bit-exact roundtrip over ALL 65,536 BF16 bit patterns (±0.0, subnormals, ±Inf, all NaNs)."""
+    all_u16 = np.arange(65536, dtype=np.uint16).reshape(256, 256)
+    # Also test a >5% exact +0.0 mix containing every single BF16 pattern to exercise ZMO & Z0 modes.
+    mix_u16 = np.concatenate([all_u16, np.zeros((32, 256), dtype=np.uint16)], axis=0)  # 288 x 256
+
+    for bit_aligned in (False, True):
+        for z0_mode, arr in ((False, all_u16), (True, mix_u16)):
+            enc = lp.encode_f12_cpu(arr, z0_mode=z0_mode, bit_aligned=bit_aligned)
+            dec = lp.decode_f12_cpu(enc)
+            assert np.array_equal(arr, dec), f"Exhaustive F12 failed (bit_aligned={bit_aligned}, z0={z0_mode})"
+
+    for var in ("hz24", "hz224"):
+        for arr in (all_u16, mix_u16):
+            enc = lp.encode_hz_cpu(arr, variant=var)
+            assert enc.e0.dtype == np.uint8 and enc.e0.nbytes == arr.shape[1]
+            dec = lp.decode_hz_cpu(enc)
+            assert np.array_equal(arr, dec), f"Exhaustive HZ ({var}, zmo={enc.zero_sparse}) failed"
+
+    print(f"[PASS] test_exhaustive_all_65536_bf16_patterns (all 0x0000..0xFFFF exact across F12 v1/v2 & HZ24/HZ224)")
+
+
 if __name__ == "__main__":
     test_f12_cpu_all_modes()
     test_f12_k_grouped_and_vechash_cpu()
     test_hz_dense_and_zmo_cpu()
+    test_exhaustive_all_65536_bf16_patterns()
     print("ALL CPU UNIT TESTS PASSED.")

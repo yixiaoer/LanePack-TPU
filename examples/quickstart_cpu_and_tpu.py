@@ -48,7 +48,10 @@ def demo_tpu_kernels() -> None:
 
     print(f"[2/2] TPU Megacore Pallas Demo on {jax.devices()[0]} (LanePack-GEMM v4 InReg-VecHash)")
     rng = np.random.default_rng(7)
-    M, d_model, d_ff = 16, 1024, 2048
+    # Use n_panels=8 (h_tile=512 -> 1024-wide Gate+Up tile, n_tile_dn=1024) so VecHash's 20-row header
+    # amortizes to 3.9% (total weight footprint ~78.9%, -21.1% HBM). Smaller tiles (e.g. n_panels=4)
+    # increase the fixed header share to ~83%.
+    M, d_model, d_ff = 16, 2048, 4096
     x = jnp.asarray(rng.standard_normal((M, d_model), dtype=np.float32) * 0.5, dtype=jnp.bfloat16)
     pre_w = rng.uniform(0.8, 1.2, size=(d_model,)).astype(np.float32)
     g = jnp.asarray(rng.standard_normal((d_model, d_ff), dtype=np.float32) / math.sqrt(d_model), dtype=jnp.bfloat16)
@@ -58,13 +61,13 @@ def demo_tpu_kernels() -> None:
     g_u16 = np.asarray(jax.lax.bitcast_convert_type(g, jnp.uint16))
     u_u16 = np.asarray(jax.lax.bitcast_convert_type(u, jnp.uint16))
     d_u16 = np.asarray(jax.lax.bitcast_convert_type(d, jnp.uint16))
-    eg, ed = lp.encode_fused_mlp_layer(g_u16, u_u16, d_u16, 512, 256, 512, 512, vechash=True)
+    eg, ed = lp.encode_fused_mlp_layer(g_u16, u_u16, d_u16, 512, 512, 512, 1024, vechash=True)
     gu_w, gns, gmp, b_gu = lp.stack_f12_weights([eg])
     dn_w, dns, dmp, b_dn = lp.stack_f12_weights([ed])
     pw_tile = jax.device_put(np.broadcast_to(pre_w[None, None, :], (1, 8, d_model)).copy())
     li_hbm = jax.device_put(np.zeros((128,), dtype=np.int32))
 
-    kern = jax.jit(lp.build_fused_mlp_kernel(M, d_model, d_ff, 512, 256, 512, 512, gns, gmp, dns, dmp, vechash=True))
+    kern = jax.jit(lp.build_fused_mlp_kernel(M, d_model, d_ff, 512, 512, 512, 1024, gns, gmp, dns, dmp, vechash=True))
     y_lp = kern(x, pw_tile, *gu_w, *dn_w, li_hbm)
     jax.block_until_ready(y_lp)
     raw_b = (g_u16.nbytes + u_u16.nbytes + d_u16.nbytes)

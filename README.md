@@ -7,7 +7,7 @@
 [![JAX](https://img.shields.io/badge/JAX-Pallas_TPU-teal.svg)](./src/lanepack)
 [![中文文档](https://img.shields.io/badge/%E6%96%87%E6%A1%A3-%E4%B8%AD%E6%96%87_README-green.svg)](./README_zh.md)
 
-**LanePack** (Python package `lanepack`, repository `LanePack-TPU`) provides **100% bit-exact lossless (0 ULP, SHA-256 verified) BFloat16 codecs** and fused Megacore Pallas kernels co-designed for the Google TPU vector architecture: 128-lane VPU, `8x128` 2D vector registers (VREGs), VLIW dual-issue ALU slots, and dual-MXU systolic arrays.
+**LanePack** (Python package `lanepack`, repository `LanePack-TPU`) provides **100% bit-exact lossless (0 ULP, SHA-256 verified, exhaustive over all 65,536 BF16 bit patterns) BFloat16 codecs** and fused Megacore Pallas kernels co-designed for the Google TPU vector architecture: 128-lane VPU, `8x128` 2D vector registers (VREGs), VLIW dual-issue ALU slots, and dual-MXU systolic arrays.
 
 ---
 
@@ -15,19 +15,30 @@
 
 | Module | Codec / Kernel | Target Hardware Tier | Summary |
 |---|---|---|---|
-| [`lanepack.f12`](./src/lanepack/f12.py) | **LanePack-F12 v1/v2** | On-chip HBM & CMEM | Fixed 12-bit vertical `8x128` packing (`~75%` footprint), LUT-free 28-op bit-aligned v2 decode (`3.50 cyc/VREG`, `2,457.6 GB/s/chip`), branchless `Z0` zero mode, and zero-CPU `VecHash` online encoder |
-| [`lanepack.hz`](./src/lanepack/hz.py) | **LanePack-HZ24 / HZ224** | PCIe, ICI & Sparse Storage | LUT-free 128-lane column-shifted hierarchical codec (`67.5%–69.5%` dense LLM weights) + **Zero-Mantissa Omission** (`44.8%–54.0%` zero-sparse weights, below exponent-only entropy bounds) + Megacore 1,024-stream online TPU encoder (`37–41 GB/s`) |
-| [`lanepack.gemm`](./src/lanepack/gemm.py) | **LanePack-GEMM v3/v4** | Fused Decode MLP | Persistent Megacore 2-TC `RMSNorm + Gate/Up + GeGLU + Down` kernel with automatic zero-spill contiguous `VMEM-Acc` (`M >= 32`), 28-op `F12 v2` unpack, and single-DMA in-register 1-slot `VecHash` (`vechash=True`, `max|diff| = 0.0e+00`) |
-| [`lanepack.kv`](./src/lanepack/kv.py) | **LanePack-KV & Attention v1/v2** | Long-Context KV Cache (`8k–32k`) | 100% on-TPU zero-CPU online lossless KV compressor (up to `191.9 GB/s`, `-21.1%` HBM) + dual-MXU FlashDecode (`D=128` and `D=512`, `1.17x–1.20x` vs. hand-written uncompressed BF16 FlashDecode, `diff = 0.0e+00`, optional `return_lse=True`) |
+| [`lanepack.f12`](./src/lanepack/f12.py) | **LanePack-F12 v1/v2** | On-chip HBM & CMEM | Fixed 12-bit vertical `8x128` packing (`~75%` footprint), LUT-free 28-op bit-aligned v2 decode (`3.50 cyc/VREG`), branchless `Z0` zero mode, and zero-CPU `VecHash` online encoder |
+| [`lanepack.hz`](./src/lanepack/hz.py) | **LanePack-HZ24 / HZ224** | PCIe, ICI & Sparse Storage | LUT-free 128-lane column-shifted hierarchical codec (`1 B/lane` `uint8` `e0`) + **Zero-Mantissa Omission** (`37%–54%` zero-sparse weights, below exponent-only entropy bounds) + Megacore 2-TC TPU Pallas **decoder** (Dense & ZMO, `67–98 GB/s/chip`) & 1,024-stream dense online encoder |
+| [`lanepack.gemm`](./src/lanepack/gemm.py) | **LanePack-GEMM v3/v4** | Fused Decode MLP | Persistent Megacore 2-TC `RMSNorm + Gate/Up + GeGLU + Down` kernel with automatic zero-spill contiguous `VMEM-Acc` (`M >= 32`), 28-op `F12 v2` unpack, and single-DMA in-register 1-slot `VecHash` (`vechash=True`, `max\|diff\| = 0.0e+00`) |
+| [`lanepack.kv`](./src/lanepack/kv.py) | **LanePack-KV & Attention v1/v2** | Long-Context KV Cache (`8k–32k`) | 100% on-TPU zero-CPU online lossless KV compressor (`190–192 GB/s`, `-21.1%` HBM) + dual-MXU FlashDecode (`D=128` & `D=512`, dynamic HBM `bp_kv` with 0 JIT recompiles across layers, clamped SMEM overflow safety, optional `return_lse=True`) |
 
 ---
 
-## Measured Highlights (4-Chip TPU v4-8)
+## Reproducible Silicon Highlights (4-Chip TPU v4-8)
 
-- **Bare-Metal `F12 v2` Unpack**: `3.50 cyc/VREG/TC` (`2,457.6 GB/s/chip`), overlapping with HBM and `128 MiB` CMEM DMA.
-- **Fused Decode MLP (`LanePack-GEMM v4`, 14B/27B/70B)**: `max|diff| = 0.0e+00` vs. uncompressed hand-written Pallas; `1.18x–1.22x` (`M=16`), `1.15x–1.19x` (`M=32`), and `1.03x–1.16x` (`M=64`) at real `0.03%` outlier rate while cutting weight HBM by `21%–25%`.
-- **Online Lossless KV & FlashDecode (`LanePack-KV/Attention v2`)**: `191.9 GB/s` on-TPU compression (`EXACT=True`); `1.200x` (`D=128`) and `1.174x` (`D=512`) at `32k` context vs. hand-written uncompressed BF16 FlashDecode with `0.0e+00` output diff.
-- **Zero-Mantissa Omission (`LanePack-HZ224`)**: `1.77x–2.34x` PCIe+decode and `1.82x–2.17x` 4-chip ICI `AllGather` wall-clock speedup on zero-sparse weights (`SHA-256` exact, `0` outliers).
+All numbers below are reproduced directly by the four-path benchmarks in [`benchmarks/`](./benchmarks/README.md) (comparing **XLA Native BF16**, **Hand-Written Uncompressed Pallas**, **Decompress-to-HBM + XLA**, and **LanePack Fused**):
+
+- **Fused Decode MLP (`LanePack-GEMM v4`, 14B / 27B / 70B @ `0.03%` outliers)** — [`bench_gemm_4path.py`](./benchmarks/bench_gemm_4path.py):
+  - `max|v4 - Hand-Pallas| = 0.0e+00` (bit-exact parity), **`78.91%` HBM** (`v3`: `75.07%`), **`1,011–1,193 GB/s`** effective weight bandwidth.
+  - **vs. XLA Native BF16**: **`1.18x–1.22x`** (`M=16`), **`1.15x–1.19x`** (`M=32`), **`1.03x–1.16x`** (`M=64`).
+  - **vs. Hand-Written Uncompressed Pallas**: **`1.23x–1.25x`** (`M=16`), **`1.20x–1.21x`** (`M=32`), **`1.08x–1.10x`** (`M=64`), and **`4.4x–5.1x`** vs. Decompress-to-HBM + XLA.
+- **Online Lossless KV & FlashDecode (`LanePack-KV/Attention v2`, `32k` context)** — [`bench_kv_attention_4path.py`](./benchmarks/bench_kv_attention_4path.py):
+  - On-TPU online KV compression **`190.4–192.1 GB/s`** (`EXACT=True`, **`78.92%` HBM**).
+  - **`D=128, P=32k`**: **`1.31x`** vs. XLA Native (`1.622 -> 1.242 ms`), **`1.196x`** vs. Hand-Written FlashDecode (`1.486 ms`), **`5.51x`** vs. Decompress+XLA (`6.843 ms`), `diff = 0.0e+00`.
+  - **`D=512, P=32k`**: **`1.178x`** vs. Hand-Written FlashDecode (`1.490 -> 1.265 ms`), **`7.80x`** vs. Decompress+XLA (`9.867 ms`), `0.97x` vs. unmasked 16-Q/head XLA `einsum`, `diff = 0.0e+00`.
+- **Zero-Mantissa Omission (`LanePack-HZ224`, 4-Chip TPU v4-8)** — [`bench_hz_pcie_and_ici.py`](./benchmarks/bench_hz_pcie_and_ici.py):
+  - 50% `2:4` & 70% pruned weights compress to **`42.7%` / `37.1%`** payload (well below `DFloat11`'s exponent-only Shannon LB of `61.7% / 60.3%`, `SHA-256` exact).
+  - Real 4-chip wall-clock speedups: **`2.53x–3.21x`** PCIe+TPU-decode (`87–67 GB/s/chip` Pallas decode) and **`2.21x–2.51x`** 4-chip ICI `AllGather` (`1.84x` PCIe+decode / `1.38x` ICI on dense weights).
+
+*Tile sizing guide*: For optimal `~78.9%` `VecHash` footprint and full HBM saturation, use `n_panels = 8` (`h_tile = 512, n_tile_dn = 1024`), `k_tile = 2048` in `LanePack-GEMM v4`, and `subs_per_chunk >= 4` (`2,048` tokens/chunk) in `LanePack-KV v2`. Smaller tiles amortize the fixed `VecHash` header over fewer elements (e.g. `~83%` at `n_panels = 4`).
 
 ---
 
@@ -39,11 +50,11 @@ cd LanePack-TPU
 pip install -e .
 ```
 
-Requires Python `>= 3.10`, `numpy >= 1.24`, and `jax >= 0.5` (TPU runtime required only for Pallas TPU kernels; CPU codecs and unit tests run anywhere with CPU JAX).
+Requires Python `>= 3.10`, `numpy >= 1.24`, and `jax >= 0.5` (TPU runtime required only for Pallas TPU kernels; CPU codecs, exhaustive 65,536-pattern BF16 tests, and checkpoint auditing run anywhere with CPU JAX).
 
 ---
 
-## Quickstart
+## Quickstart & Verification
 
 ### 1. Bit-Exact BF16 Compression on CPU
 
@@ -65,18 +76,25 @@ assert np.array_equal(w_u16, lp.decode_hz_cpu(enc_hz))
 print(f"F12 v2: {100 * enc_f12.ratio:.2f}% | HZ224: {100 * enc_hz.ratio:.2f}% | Bit-Exact: True")
 ```
 
-### 2. Run Examples & Verification Suites
+### 2. Run Automated Tests, Streaming Checkpoint Audit & 4-Path Benchmarks
 
 ```bash
-# Pure-CPU bit-exact unit tests and example (no TPU required)
+# Pure-CPU bit-exact tests (includes exhaustive all-65,536 BF16 bit patterns) & examples
 JAX_PLATFORMS=cpu python tests/test_lanepack_cpu.py
 JAX_PLATFORMS=cpu python examples/quickstart_cpu_and_tpu.py
+JAX_PLATFORMS=cpu python examples/real_checkpoint_end2end.py --synthetic
 
-# Full TPU verification suite (all 4 modules: f12, hz, gemm v3/v4, kv/attention v1/v2 + LSE)
+# Stream-audit any local HuggingFace safetensors checkpoint (zero HF dependencies)
+python examples/real_checkpoint_end2end.py --model-dir /path/to/checkpoint --max-tensors 16
+
+# Full TPU verification suite (F12, HZ Dense/ZMO TPU decoder, GEMM v3/v4, KV/Attn v1/v2 + dynamic base_exp + overflow clamping)
 python tests/test_lanepack_tpu.py
-```
 
-See [`examples/quickstart_cpu_and_tpu.py`](./examples/quickstart_cpu_and_tpu.py) and [`tests/test_lanepack_tpu.py`](./tests/test_lanepack_tpu.py) for end-to-end usage of `encode_fused_mlp_layer`, `build_fused_mlp_kernel`, `build_vechash_kv_v2_compressor`, and `build_lanepack_flash_decode_v2` / `build_lanepack_flash_decode_v2_d512`.
+# Four-path TPU benchmarks (XLA Native vs Hand-Pallas vs Decompress+XLA vs LanePack Fused)
+python benchmarks/bench_gemm_4path.py
+python benchmarks/bench_kv_attention_4path.py
+python benchmarks/bench_hz_pcie_and_ici.py
+```
 
 ---
 
@@ -93,14 +111,20 @@ LanePack-TPU/
 ├── src/lanepack/
 │   ├── __init__.py                     # Public API exports
 │   ├── f12.py                          # LanePack-F12 v1/v2 codecs & VecHash online encoder
-│   ├── hz.py                           # LanePack-HZ24/HZ224 codecs & 1,024-stream TPU encoder
+│   ├── hz.py                           # LanePack-HZ24/HZ224 codecs, TPU Dense/ZMO decoder & 1,024-stream encoder
 │   ├── gemm.py                         # LanePack-GEMM v3/v4 persistent fused MLP kernels
-│   └── kv.py                           # LanePack-KV & Attention v1/v2 FlashDecode kernels
+│   └── kv.py                           # LanePack-KV & Attention v1/v2 FlashDecode kernels (dynamic bp_kv, safe clamping)
 ├── tests/
-│   ├── test_lanepack_cpu.py            # Pure-CPU bit-exact codec verification
-│   └── test_lanepack_tpu.py            # End-to-end TPU silicon verification suite
-└── examples/
-    └── quickstart_cpu_and_tpu.py       # Minimal runnable CPU & TPU example
+│   ├── test_lanepack_cpu.py            # Pure-CPU bit-exact & exhaustive 65,536 BF16 test suite
+│   └── test_lanepack_tpu.py            # End-to-end TPU silicon verification & overflow stress suite
+├── examples/
+│   ├── quickstart_cpu_and_tpu.py       # Minimal runnable CPU & TPU example
+│   └── real_checkpoint_end2end.py      # Streaming safetensors real-checkpoint audit & TPU MLP showcase
+└── benchmarks/
+    ├── README.md                       # Verified 4-path TPU v4-8 benchmark tables
+    ├── bench_gemm_4path.py             # 14B/27B/70B 4-path fused MLP benchmark
+    ├── bench_kv_attention_4path.py     # 8k–32k D=128/D=512 4-path KV & FlashDecode benchmark
+    └── bench_hz_pcie_and_ici.py        # Dense & ZMO TPU decode, PCIe & 4-chip ICI AllGather benchmark
 ```
 
 ---

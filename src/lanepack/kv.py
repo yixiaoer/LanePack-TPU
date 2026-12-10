@@ -1,11 +1,15 @@
 """LanePack-KV & LanePack-Attention: 100% On-TPU Online Lossless BF16 KV Cache & Dual-MXU FlashDecode.
 
 Provides:
-  - `build_online_kv_compressor`:   Zero-CPU ascending-VREG 4x-unrolled `LanePack-F12` online KV compressor (~31 GB/s,
-                                    -24.6% KV HBM, 100.000% SHA-256 bit-exact).
-  - `build_online_kv_decompressor`: Bit-exact streaming KV decompressor for verification and KV offloading.
-  - `build_lanepack_flash_decode`:  Dual-MXU 512-token ping-pong `LanePack-Attention` for `D = 128` (`0.00e+00` diff vs FlashDecode).
-  - `build_lanepack_flash_decode_d512`: Dual-MXU 128-token ping-pong `LanePack-Attention` for Gemma 4 Global `D = 512`.
+  - `pack_kv_base_exps`:              Packs dynamic K/V base exponents into a `(128,)` `uint32` SMEM vector (zero JIT recompilation across layers).
+  - `build_online_kv_compressor`:     Zero-CPU ascending-VREG 4x-unrolled `LanePack-F12` v1 online KV compressor.
+  - `build_online_kv_decompressor`:   Bit-exact streaming v1 KV decompressor.
+  - `build_lanepack_flash_decode`:    Dual-MXU 512-token ping-pong `LanePack-Attention` v1 for `D = 128`.
+  - `build_lanepack_flash_decode_d512`: Dual-MXU 128-token ping-pong `LanePack-Attention` v1 for `D = 512`.
+  - `build_vechash_kv_v2_compressor`: Zero-scalar-stall 2-slot `VecHash` + 28-op `F12 v2` online KV compressor (`~192 GB/s`).
+  - `build_vechash_kv_v2_decompressor`: Bit-exact streaming v2 KV decompressor.
+  - `build_lanepack_flash_decode_v2`: Dual-MXU `LanePack-Attention` v2 (`D = 128`, in-register `VecHash` + `F12 v2`).
+  - `build_lanepack_flash_decode_v2_d512`: Dual-MXU `LanePack-Attention` v2 (`D = 512`, optional `return_lse=True`).
 """
 
 from __future__ import annotations
@@ -16,23 +20,42 @@ from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 
 
+def pack_kv_base_exps(base_exp_k, base_exp_v) -> jax.Array:
+    """Pack scalar K and V base exponents (Python `int` or traced JAX scalar) into a `(128,)` `uint32` vector."""
+    ek = jnp.asarray(base_exp_k, dtype=jnp.uint32)
+    ev = jnp.asarray(base_exp_v, dtype=jnp.uint32)
+    bp_k = (ek << jnp.uint32(23)) | (ek << jnp.uint32(7))
+    bp_v = (ev << jnp.uint32(23)) | (ev << jnp.uint32(7))
+    return jnp.zeros((128,), dtype=jnp.uint32).at[0].set(bp_k).at[1].set(bp_v)
+
+
+def _resolve_bp_kv(default_bk, default_bv, base_exp_k, base_exp_v, bp_kv) -> jax.Array:
+    if bp_kv is not None:
+        return jnp.asarray(bp_kv, dtype=jnp.uint32)
+    ek = default_bk if base_exp_k is None else base_exp_k
+    ev = default_bv if base_exp_v is None else base_exp_v
+    if ek is None or ev is None:
+        raise ValueError("Provide `(base_exp_k, base_exp_v)` either at build time, at call time, or via `bp_kv`.")
+    return pack_kv_base_exps(ek, ev)
+
+
 def build_online_kv_compressor(
     n_tasks_tc: int,
     n_chunks: int,
     subs_per_chunk: int,
-    base_exp_k: int,
-    base_exp_v: int,
-    max_out_task: int,
+    base_exp_k: int | None = None,
+    base_exp_v: int | None = None,
+    max_out_task: int = 2048,
 ):
     """Build a 100% on-TPU zero-CPU Megacore 2-TC online `LanePack-KV` compressor.
 
     Input shape: `[2, n_tasks_tc, n_chunks, subs_per_chunk * 2 * 512, 128]` bfloat16,
     where each sub-block stores alternating K (pre-transposed panels) and V `[512, 128]` slices.
     Emits ascending-VREG 4x-unrolled hazard-free outlier metadata `(off_s, loc_s, val_s, cnt_s)`.
+    `cnt_s[..., 0]` holds the true uncapped outlier count; `cnt_s[..., 4]` is `1` if any overflow occurred.
+    `base_exp_k`/`base_exp_v` may be omitted here and passed dynamically at call time with zero JIT recompilation.
     """
     tc_mesh = pltpu.TensorCoreMesh(axis_name="tc", num_cores=2)
-    bp_k = jnp.uint32((base_exp_k << 23) | (base_exp_k << 7))
-    bp_v = jnp.uint32((base_exp_v << 23) | (base_exp_v << 7))
     n_kv_subs = subs_per_chunk * 2
     raw_rows = n_kv_subs * 512
     comp_rows = n_kv_subs * 192
@@ -40,7 +63,9 @@ def build_online_kv_compressor(
     total_subs_pad = ((total_subs + 127) // 128) * 128
     max_out_pad = ((max_out_task + 127) // 128) * 128
 
-    def run(kv_raw):
+    def run(kv_raw, base_exp_k_dyn=None, base_exp_v_dyn=None, *, bp_kv=None):
+        bp_vec = _resolve_bp_kv(base_exp_k, base_exp_v, base_exp_k_dyn, base_exp_v_dyn, bp_kv)
+
         @pl.kernel(
             out_type=(
                 pltpu.HBM((2, n_tasks_tc, n_chunks, comp_rows, 128), jnp.uint32),
@@ -53,6 +78,7 @@ def build_online_kv_compressor(
             scratch_types=(
                 pltpu.VMEM((2, raw_rows, 128), jnp.bfloat16),
                 pltpu.VMEM((2, comp_rows, 128), jnp.uint32),
+                pltpu.SMEM((128,), jnp.uint32),
                 pltpu.SMEM((3, total_subs_pad), jnp.int32),
                 pltpu.SMEM((max_out_pad,), jnp.int32),
                 pltpu.SMEM((max_out_pad,), jnp.uint32),
@@ -69,11 +95,13 @@ def build_online_kv_compressor(
             compiler_params=pltpu.CompilerParams(disable_bounds_checks=True, disable_semaphore_checks=True),
         )
         def kernel(
-            raw_ref, comp_ref, off_ref, loc_ref, val_ref, cnt_ref,
-            in_buf, out_buf, off_s, loc_s, val_s, ul_s, uv_s, dl_s, dv_s, cnt_s,
+            raw_ref, bp_ref, comp_ref, off_ref, loc_ref, val_ref, cnt_ref,
+            in_buf, out_buf, bp_s, off_s, loc_s, val_s, ul_s, uv_s, dl_s, dv_s, cnt_s,
             s_in, s_out, s_m,
         ):
             core = jax.lax.axis_index("tc")
+            d_bp = pltpu.make_async_copy(bp_ref, bp_s, s_m.at[0]); d_bp.start(); d_bp.wait()
+            bp_k, bp_v = bp_s[0], bp_s[1]
             m_lo, s_lo = jnp.uint32(0x007F007F), jnp.uint32(0x00800080)
             m_hi, s_hi = jnp.uint32(0x7F007F00), jnp.uint32(0x80008000)
             n0, n1 = jnp.uint32(0x000F000F), jnp.uint32(0x00F000F0)
@@ -81,6 +109,7 @@ def build_online_kv_compressor(
             u8, u7, u3, u1, u5 = jnp.uint32(8), jnp.uint32(7), jnp.uint32(3), jnp.uint32(1), jnp.uint32(5)
             e_mask, guard, bad_mask = jnp.uint32(0x7F807F80), jnp.uint32(0x80008000), jnp.uint32(0xF800F800)
             zero_u32, zero_i32 = jnp.uint32(0), jnp.int32(0)
+            max_out_i32 = jnp.int32(max_out_pad)
             idx_8192 = (jax.lax.broadcasted_iota(jnp.int32, (64, 128), 0) << jnp.int32(7)) | jax.lax.broadcasted_iota(jnp.int32, (64, 128), 1)
             c_8192 = jnp.int32(8192)
 
@@ -118,9 +147,14 @@ def build_online_kv_compressor(
                             @pl.when(is_new_vr)
                             def _():
                                 nu = cnt_s[1]
-                                ul_s[nu] = full_loc
-                                uv_s[nu] = val
-                                cnt_s[1] = nu + jnp.int32(1)
+                                @pl.when(nu < jnp.int32(128))
+                                def _():
+                                    ul_s[nu] = full_loc
+                                    uv_s[nu] = val
+                                    cnt_s[1] = nu + jnp.int32(1)
+                                @pl.when(nu >= jnp.int32(128))
+                                def _():
+                                    cnt_s[4] = jnp.int32(1)
                                 cnt_s[3] = vr
                             @pl.when(~is_new_vr)
                             def _():
@@ -130,34 +164,43 @@ def build_online_kv_compressor(
                                     dl_s[nd] = full_loc
                                     dv_s[nd] = val
                                     cnt_s[2] = nd + jnp.int32(1)
+                                @pl.when(nd >= jnp.int32(256))
+                                def _():
+                                    cnt_s[4] = jnp.int32(1)
                             b_nxt = jnp.where(idx_8192 == ll, zero_u32, b_cur)
                             return (b_nxt, jnp.min(jnp.where(b_nxt != zero_u32, idx_8192, c_8192)))
                         jax.lax.while_loop(cond_fn, body_fn, (bad, first))
 
                 cur, nu, nd = cnt_s[0], cnt_s[1], cnt_s[2]
-                nu4 = (nu >> jnp.int32(2)) << jnp.int32(2)
-                off_s[0, sub_global] = cur
-                off_s[1, sub_global] = cur + nu4
+                p0_c = jnp.minimum(cur, max_out_i32)
+                u_end_c = jnp.minimum(cur + nu, max_out_i32)
+                nu4_c = ((u_end_c - p0_c) >> jnp.int32(2)) << jnp.int32(2)
+                off_s[0, sub_global] = p0_c
+                off_s[1, sub_global] = p0_c + nu4_c
                 @pl.loop(0, nu)
                 def _(k):
                     idx_o = cur + k
-                    @pl.when(idx_o < jnp.int32(max_out_pad))
+                    @pl.when(idx_o < max_out_i32)
                     def _():
                         loc_s[idx_o] = ul_s[k]; val_s[idx_o] = uv_s[k]
                 cur2 = cur + nu
                 @pl.loop(0, nd)
                 def _(k):
                     idx_o = cur2 + k
-                    @pl.when(idx_o < jnp.int32(max_out_pad))
+                    @pl.when(idx_o < max_out_i32)
                     def _():
                         loc_s[idx_o] = dl_s[k]; val_s[idx_o] = dv_s[k]
                 end_p = cur2 + nd
-                off_s[2, sub_global] = end_p
+                off_s[2, sub_global] = jnp.minimum(end_p, max_out_i32)
+                @pl.when(end_p > max_out_i32)
+                def _():
+                    cnt_s[4] = jnp.int32(1)
                 cnt_s[0] = end_p
 
             @pl.loop(0, n_tasks_tc)
             def _(ti):
                 cnt_s[0] = zero_i32
+                cnt_s[4] = zero_i32
                 def dma_in(ci, sl): return pltpu.make_async_copy(raw_ref.at[core, ti, ci], in_buf.at[sl], s_in.at[sl])
                 def dma_out(ci, sl): return pltpu.make_async_copy(out_buf.at[sl], comp_ref.at[core, ti, ci], s_out.at[sl])
                 dma_in(0, 0).start()
@@ -183,7 +226,7 @@ def build_online_kv_compressor(
                 dm3 = pltpu.make_async_copy(cnt_s, cnt_ref.at[core, ti, 0], s_m.at[3]); dm3.start()
                 dm0.wait(); dm1.wait(); dm2.wait(); dm3.wait()
 
-        return kernel(kv_raw)
+        return kernel(kv_raw, bp_vec)
     return run
 
 
@@ -191,27 +234,28 @@ def build_online_kv_decompressor(
     n_tasks_tc: int,
     n_chunks: int,
     subs_per_chunk: int,
-    base_exp_k: int,
-    base_exp_v: int,
-    max_out_task: int,
+    base_exp_k: int | None = None,
+    base_exp_v: int | None = None,
+    max_out_task: int = 2048,
 ):
     """Build a bit-exact Megacore 2-TC streaming `LanePack-KV` decompressor."""
     tc_mesh = pltpu.TensorCoreMesh(axis_name="tc", num_cores=2)
-    bp_k = jnp.uint32((base_exp_k << 23) | (base_exp_k << 7))
-    bp_v = jnp.uint32((base_exp_v << 23) | (base_exp_v << 7))
     n_kv_subs = subs_per_chunk * 2
     raw_rows = n_kv_subs * 512
     comp_rows = n_kv_subs * 192
     total_subs_pad = ((n_chunks * n_kv_subs + 127) // 128) * 128
     max_out_pad = ((max_out_task + 127) // 128) * 128
 
-    def run(kv_comp, off_meta, out_loc, out_val):
+    def run(kv_comp, off_meta, out_loc, out_val, base_exp_k_dyn=None, base_exp_v_dyn=None, *, bp_kv=None):
+        bp_vec = _resolve_bp_kv(base_exp_k, base_exp_v, base_exp_k_dyn, base_exp_v_dyn, bp_kv)
+
         @pl.kernel(
             out_type=pltpu.HBM((2, n_tasks_tc, n_chunks, raw_rows, 128), jnp.bfloat16),
             mesh=tc_mesh,
             scratch_types=(
                 pltpu.VMEM((2, comp_rows, 128), jnp.uint32),
                 pltpu.VMEM((2, raw_rows // 2, 128), jnp.uint32),
+                pltpu.SMEM((128,), jnp.uint32),
                 pltpu.SMEM((3, total_subs_pad), jnp.int32),
                 pltpu.SMEM((max_out_pad,), jnp.int32),
                 pltpu.SMEM((max_out_pad,), jnp.uint32),
@@ -222,10 +266,13 @@ def build_online_kv_decompressor(
             name=f"lanepack_kv_dec_t{n_tasks_tc}_c{n_chunks}_s{subs_per_chunk}",
             compiler_params=pltpu.CompilerParams(disable_bounds_checks=True, disable_semaphore_checks=True),
         )
-        def kernel(c_ref, off_ref, loc_ref, val_ref, w_ref, in_buf, out_buf, off_s, loc_s, val_s, s_in, s_out, s_m):
+        def kernel(c_ref, off_ref, loc_ref, val_ref, bp_ref, w_ref, in_buf, out_buf, bp_s, off_s, loc_s, val_s, s_in, s_out, s_m):
             core = jax.lax.axis_index("tc")
+            d_bp = pltpu.make_async_copy(bp_ref, bp_s, s_m.at[0]); d_bp.start(); d_bp.wait()
+            bp_k, bp_v = bp_s[0], bp_s[1]
             m_mask, s_mask, e_mask = jnp.uint32(0x007F007F), jnp.uint32(0x80008000), jnp.uint32(0x07800780)
             u8, u7, u3, u1, u5 = jnp.uint32(8), jnp.uint32(7), jnp.uint32(3), jnp.uint32(1), jnp.uint32(5)
+            max_out_i32 = jnp.int32(max_out_pad)
             idx_iota = (jax.lax.broadcasted_iota(jnp.int32, (8, 128), 0) << jnp.int32(7)) | jax.lax.broadcasted_iota(jnp.int32, (8, 128), 1)
 
             def unpack_and_patch(sl, sub_local, sub_global, bp_val):
@@ -238,7 +285,8 @@ def build_online_kv_decompressor(
                     out_buf[sl, pl.ds(ro0 + p * 64 + 16, 16), :] = ((a0 >> u8) & m_mask) | (a0 & s_mask) | (((bb << u3) & e_mask) + bp_val)
                     out_buf[sl, pl.ds(ro0 + p * 64 + 32, 16), :] = (a1 & m_mask) | ((a1 << u8) & s_mask) | (((bb >> u1) & e_mask) + bp_val)
                     out_buf[sl, pl.ds(ro0 + p * 64 + 48, 16), :] = ((a1 >> u8) & m_mask) | (a1 & s_mask) | (((bb >> u5) & e_mask) + bp_val)
-                p0, p_end = off_s[0, sub_global], off_s[2, sub_global]
+                p0 = jnp.minimum(off_s[0, sub_global], max_out_i32)
+                p_end = jnp.minimum(off_s[2, sub_global], max_out_i32)
                 @pl.loop(p0, p_end)
                 def _(p):
                     loc = loc_s[p]
@@ -271,7 +319,7 @@ def build_online_kv_decompressor(
                 def _(): dma_out(n_chunks - 2, (n_chunks - 2) % 2).wait()
                 dma_out(n_chunks - 1, (n_chunks - 1) % 2).wait()
 
-        return kernel(kv_comp, off_meta, out_loc, out_val)
+        return kernel(kv_comp, off_meta, out_loc, out_val, bp_vec)
     return run
 
 
@@ -279,22 +327,22 @@ def build_lanepack_flash_decode(
     n_tasks_tc: int,
     n_chunks: int,
     subs_per_chunk: int,
-    base_exp_k: int,
-    base_exp_v: int,
-    max_out_task: int,
-    scale: float,
+    base_exp_k: int | None = None,
+    base_exp_v: int | None = None,
+    max_out_task: int = 2048,
+    scale: float = 1.0,
 ):
     """Megacore 2-TC Dual-MXU 512-Token Ping-Pong `LanePack-Attention` (`D = 128`)."""
     tc_mesh = pltpu.TensorCoreMesh(axis_name="tc", num_cores=2)
-    bp_k = jnp.uint32((base_exp_k << 23) | (base_exp_k << 7))
-    bp_v = jnp.uint32((base_exp_v << 23) | (base_exp_v << 7))
     n_kv_subs = subs_per_chunk * 2
     comp_rows = n_kv_subs * 192
     total_subs_pad = ((n_chunks * n_kv_subs + 127) // 128) * 128
     max_out_pad = ((max_out_task + 127) // 128) * 128
     scale_log2e = jnp.float32(scale * 1.4426950408889634)
 
-    def run(q_hbm, kv_comp, off_meta, out_loc, out_val):
+    def run(q_hbm, kv_comp, off_meta, out_loc, out_val, base_exp_k_dyn=None, base_exp_v_dyn=None, *, bp_kv=None):
+        bp_vec = _resolve_bp_kv(base_exp_k, base_exp_v, base_exp_k_dyn, base_exp_v_dyn, bp_kv)
+
         @pl.kernel(
             out_type=pltpu.HBM((2, n_tasks_tc, 16, 128), jnp.bfloat16),
             mesh=tc_mesh,
@@ -304,6 +352,7 @@ def build_lanepack_flash_decode(
                 pltpu.VMEM((256, 128), jnp.uint32),
                 pltpu.VMEM((256, 128), jnp.uint32),
                 pltpu.VMEM((2, 16, 128), jnp.bfloat16),
+                pltpu.SMEM((128,), jnp.uint32),
                 pltpu.SMEM((3, total_subs_pad), jnp.int32),
                 pltpu.SMEM((max_out_pad,), jnp.int32),
                 pltpu.SMEM((max_out_pad,), jnp.uint32),
@@ -316,20 +365,22 @@ def build_lanepack_flash_decode(
             compiler_params=pltpu.CompilerParams(disable_bounds_checks=True, disable_semaphore_checks=True),
         )
         def kernel(
-            q_ref, c_ref, off_ref, loc_ref, val_ref, out_ref,
-            q_buf, c_buf, stage_k, stage_v, o_buf, off_s, loc_s, val_s,
+            q_ref, c_ref, off_ref, loc_ref, val_ref, bp_ref, out_ref,
+            q_buf, c_buf, stage_k, stage_v, o_buf, bp_s, off_s, loc_s, val_s,
             s_kv, s_q, s_o, s_m,
         ):
             core = jax.lax.axis_index("tc")
+            d_bp = pltpu.make_async_copy(bp_ref, bp_s, s_m.at[0]); d_bp.start(); d_bp.wait()
+            bp_k, bp_v = bp_s[0], bp_s[1]
             m_mask, s_mask, e_mask = jnp.uint32(0x007F007F), jnp.uint32(0x80008000), jnp.uint32(0x07800780)
             u8, u7, u3, u1, u5 = jnp.uint32(8), jnp.uint32(7), jnp.uint32(3), jnp.uint32(1), jnp.uint32(5)
+            zero_i32, max_out_i32 = jnp.int32(0), jnp.int32(max_out_pad)
             idx_iota = (jax.lax.broadcasted_iota(jnp.int32, (8, 128), 0) << jnp.int32(7)) | jax.lax.broadcasted_iota(jnp.int32, (8, 128), 1)
             total_steps = n_tasks_tc * n_chunks
 
             def dma_c(step, sl): return pltpu.make_async_copy(c_ref.at[core, step // n_chunks, step % n_chunks], c_buf.at[sl], s_kv.at[sl])
             def dma_q(ti, qsl): return pltpu.make_async_copy(q_ref.at[core, ti], q_buf.at[qsl], s_q.at[qsl])
             def dma_o(ti, osl): return pltpu.make_async_copy(o_buf.at[osl], out_ref.at[core, ti], s_o.at[osl])
-            def dma_l(ti, osl): return pltpu.make_async_copy(lse_buf.at[osl], lse_ref.at[core, ti], s_l.at[osl])
 
             def unpack_sub(sl, sub_local, bp_val, dst_ref):
                 ri0 = sub_local * 192
@@ -343,7 +394,10 @@ def build_lanepack_flash_decode(
                     dst_ref[pl.ds(p * 64 + 48, 16), :] = ((a1 >> u8) & m_mask) | (a1 & s_mask) | (((bb >> u5) & e_mask) + bp_val)
 
             def patch_sub_u4(sub_global, dst_ref):
-                p0, p_u4, p_end = off_s[0, sub_global], off_s[1, sub_global], off_s[2, sub_global]
+                p0 = jnp.minimum(off_s[0, sub_global], max_out_i32)
+                p_u4_raw = jnp.minimum(off_s[1, sub_global], max_out_i32)
+                p_u4 = p0 + ((jnp.maximum(p_u4_raw - p0, zero_i32) >> jnp.int32(2)) << jnp.int32(2))
+                p_end = jnp.minimum(off_s[2, sub_global], max_out_i32)
                 @pl.loop(p0, p_u4, step=4)
                 def _(p):
                     l0, l1, l2, l3 = loc_s[p], loc_s[p + 1], loc_s[p + 2], loc_s[p + 3]
@@ -463,7 +517,7 @@ def build_lanepack_flash_decode(
             def _(): dma_o(n_tasks_tc - 2, (n_tasks_tc - 2) % 2).wait()
             dma_o(n_tasks_tc - 1, (n_tasks_tc - 1) % 2).wait()
 
-        return kernel(q_hbm, kv_comp, off_meta, out_loc, out_val)
+        return kernel(q_hbm, kv_comp, off_meta, out_loc, out_val, bp_vec)
     return run
 
 
@@ -471,22 +525,22 @@ def build_lanepack_flash_decode_d512(
     n_tasks_tc: int,
     n_chunks: int,
     subs_per_chunk: int,
-    base_exp_k: int,
-    base_exp_v: int,
-    max_out_task: int,
-    scale: float,
+    base_exp_k: int | None = None,
+    base_exp_v: int | None = None,
+    max_out_task: int = 2048,
+    scale: float = 1.0,
 ):
-    """Megacore 2-TC Dual-MXU 128-Token Ping-Pong `LanePack-Attention` for Gemma 4 Global `D = 512`."""
+    """Megacore 2-TC Dual-MXU 128-Token Ping-Pong `LanePack-Attention` for Global `D = 512`."""
     tc_mesh = pltpu.TensorCoreMesh(axis_name="tc", num_cores=2)
-    bp_k = jnp.uint32((base_exp_k << 23) | (base_exp_k << 7))
-    bp_v = jnp.uint32((base_exp_v << 23) | (base_exp_v << 7))
     n_kv_subs = subs_per_chunk * 2
     comp_rows = n_kv_subs * 192
     total_subs_pad = ((n_chunks * n_kv_subs + 127) // 128) * 128
     max_out_pad = ((max_out_task + 127) // 128) * 128
     scale_log2e = jnp.float32(scale * 1.4426950408889634)
 
-    def run(q_hbm, kv_comp, off_meta, out_loc, out_val):
+    def run(q_hbm, kv_comp, off_meta, out_loc, out_val, base_exp_k_dyn=None, base_exp_v_dyn=None, *, bp_kv=None):
+        bp_vec = _resolve_bp_kv(base_exp_k, base_exp_v, base_exp_k_dyn, base_exp_v_dyn, bp_kv)
+
         @pl.kernel(
             out_type=pltpu.HBM((2, n_tasks_tc, 16, 512), jnp.bfloat16),
             mesh=tc_mesh,
@@ -496,6 +550,7 @@ def build_lanepack_flash_decode_d512(
                 pltpu.VMEM((256, 128), jnp.uint32),
                 pltpu.VMEM((256, 128), jnp.uint32),
                 pltpu.VMEM((2, 16, 512), jnp.bfloat16),
+                pltpu.SMEM((128,), jnp.uint32),
                 pltpu.SMEM((3, total_subs_pad), jnp.int32),
                 pltpu.SMEM((max_out_pad,), jnp.int32),
                 pltpu.SMEM((max_out_pad,), jnp.uint32),
@@ -508,20 +563,22 @@ def build_lanepack_flash_decode_d512(
             compiler_params=pltpu.CompilerParams(disable_bounds_checks=True, disable_semaphore_checks=True),
         )
         def kernel(
-            q_ref, c_ref, off_ref, loc_ref, val_ref, out_ref,
-            q_buf, c_buf, stage_k, stage_v, o_buf, off_s, loc_s, val_s,
+            q_ref, c_ref, off_ref, loc_ref, val_ref, bp_ref, out_ref,
+            q_buf, c_buf, stage_k, stage_v, o_buf, bp_s, off_s, loc_s, val_s,
             s_kv, s_q, s_o, s_m,
         ):
             core = jax.lax.axis_index("tc")
+            d_bp = pltpu.make_async_copy(bp_ref, bp_s, s_m.at[0]); d_bp.start(); d_bp.wait()
+            bp_k, bp_v = bp_s[0], bp_s[1]
             m_mask, s_mask, e_mask = jnp.uint32(0x007F007F), jnp.uint32(0x80008000), jnp.uint32(0x07800780)
             u8, u7, u3, u1, u5 = jnp.uint32(8), jnp.uint32(7), jnp.uint32(3), jnp.uint32(1), jnp.uint32(5)
+            zero_i32, max_out_i32 = jnp.int32(0), jnp.int32(max_out_pad)
             idx_iota = (jax.lax.broadcasted_iota(jnp.int32, (8, 128), 0) << jnp.int32(7)) | jax.lax.broadcasted_iota(jnp.int32, (8, 128), 1)
             total_steps = n_tasks_tc * n_chunks
 
             def dma_c(step, sl): return pltpu.make_async_copy(c_ref.at[core, step // n_chunks, step % n_chunks], c_buf.at[sl], s_kv.at[sl])
             def dma_q(ti, qsl): return pltpu.make_async_copy(q_ref.at[core, ti], q_buf.at[qsl], s_q.at[qsl])
             def dma_o(ti, osl): return pltpu.make_async_copy(o_buf.at[osl], out_ref.at[core, ti], s_o.at[osl])
-            def dma_l(ti, osl): return pltpu.make_async_copy(lse_buf.at[osl], lse_ref.at[core, ti], s_l.at[osl])
 
             def unpack_sub(sl, sub_local, bp_val, dst_ref):
                 ri0 = sub_local * 192
@@ -535,7 +592,10 @@ def build_lanepack_flash_decode_d512(
                     dst_ref[pl.ds(p * 64 + 48, 16), :] = ((a1 >> u8) & m_mask) | (a1 & s_mask) | (((bb >> u5) & e_mask) + bp_val)
 
             def patch_sub_u4(sub_global, dst_ref):
-                p0, p_u4, p_end = off_s[0, sub_global], off_s[1, sub_global], off_s[2, sub_global]
+                p0 = jnp.minimum(off_s[0, sub_global], max_out_i32)
+                p_u4_raw = jnp.minimum(off_s[1, sub_global], max_out_i32)
+                p_u4 = p0 + ((jnp.maximum(p_u4_raw - p0, zero_i32) >> jnp.int32(2)) << jnp.int32(2))
+                p_end = jnp.minimum(off_s[2, sub_global], max_out_i32)
                 @pl.loop(p0, p_u4, step=4)
                 def _(p):
                     l0, l1, l2, l3 = loc_s[p], loc_s[p + 1], loc_s[p + 2], loc_s[p + 3]
@@ -654,7 +714,7 @@ def build_lanepack_flash_decode_d512(
             def _(): dma_o(n_tasks_tc - 2, (n_tasks_tc - 2) % 2).wait()
             dma_o(n_tasks_tc - 1, (n_tasks_tc - 1) % 2).wait()
 
-        return kernel(q_hbm, kv_comp, off_meta, out_loc, out_val)
+        return kernel(q_hbm, kv_comp, off_meta, out_loc, out_val, bp_vec)
     return run
 
 
@@ -662,38 +722,43 @@ def build_vechash_kv_v2_compressor(
     n_tasks_tc: int,
     n_chunks: int,
     subs_per_chunk: int,
-    base_exp_k: int,
-    base_exp_v: int,
+    base_exp_k: int | None = None,
+    base_exp_v: int | None = None,
     max_ovf_task: int = 256,
 ):
     """100% on-TPU zero-CPU Megacore 2-TC `LanePack-KV v2` online compressor:
     Bit-Aligned `LanePack-F12 v2` (7-op `a0/a1`) + 2-slot `(16, 128)` `VecHash` + exact triple-collision fallback CSR.
+
+    `cnt_ref[..., 0]` stores the true uncapped triple-collision count; `cnt_ref[..., 1]` is `1` if overflow exceeded
+    `max_ovf_pad` (in which case `off_meta` is clamped to `max_ovf_pad` so downstream kernels never read OOB SMEM).
+    `base_exp_k`/`base_exp_v` may be omitted at build time and passed dynamically at call time with zero JIT recompilation.
     """
     assert subs_per_chunk <= 15, "t_id = sb*16 + p*4 + q must fit in 8-bit [0..239] (0xFF = empty)"
     tc_mesh = pltpu.TensorCoreMesh(axis_name="tc", num_cores=2)
-    bp_k = jnp.uint32((base_exp_k << 23) | (base_exp_k << 7))
-    bp_v = jnp.uint32((base_exp_v << 23) | (base_exp_v << 7))
     n_kv_subs = subs_per_chunk * 2
     raw_rows = n_kv_subs * 512
     comp_rows = n_kv_subs * 192
     total_subs_pad = ((n_chunks * n_kv_subs + 127) // 128) * 128
     max_ovf_pad = ((max_ovf_task + 127) // 128) * 128
 
-    def run(kv_raw):
+    def run(kv_raw, base_exp_k_dyn=None, base_exp_v_dyn=None, *, bp_kv=None):
+        bp_vec = _resolve_bp_kv(base_exp_k, base_exp_v, base_exp_k_dyn, base_exp_v_dyn, bp_kv)
+
         @pl.kernel(
             out_type=(
                 pltpu.HBM((2, n_tasks_tc, n_chunks, comp_rows, 128), jnp.uint32),  # F12 v2 bit-aligned
                 pltpu.HBM((2, n_tasks_tc, n_chunks, 80, 128), jnp.uint32),         # [loc_pk(16), vk0(16), vk1(16), vv0(16), vv1(16)]
-                pltpu.HBM((2, n_tasks_tc, 2, total_subs_pad), jnp.int32),          # [off_start, off_end] rare CSR
+                pltpu.HBM((2, n_tasks_tc, 2, total_subs_pad), jnp.int32),          # [off_start, off_end] rare CSR (clamped)
                 pltpu.HBM((2, n_tasks_tc, 1, max_ovf_pad), jnp.int32),             # rare triple-collision loc
                 pltpu.HBM((2, n_tasks_tc, 1, max_ovf_pad), jnp.uint32),            # rare triple-collision val
-                pltpu.HBM((2, n_tasks_tc, 1, 128), jnp.int32),                     # total overflow count
+                pltpu.HBM((2, n_tasks_tc, 1, 128), jnp.int32),                     # [0]=true overflow count, [1]=overflow_flag
             ),
             mesh=tc_mesh,
             scratch_types=(
                 pltpu.VMEM((2, raw_rows, 128), jnp.bfloat16),
                 pltpu.VMEM((2, comp_rows, 128), jnp.uint32),
                 pltpu.VMEM((2, 80, 128), jnp.uint32),
+                pltpu.SMEM((128,), jnp.uint32),
                 pltpu.SMEM((2, total_subs_pad), jnp.int32),
                 pltpu.SMEM((max_ovf_pad,), jnp.int32),
                 pltpu.SMEM((max_ovf_pad,), jnp.uint32),
@@ -707,11 +772,13 @@ def build_vechash_kv_v2_compressor(
             compiler_params=pltpu.CompilerParams(disable_bounds_checks=True, disable_semaphore_checks=True),
         )
         def kernel(
-            raw_ref, comp_ref, vh_ref, off_ref, loc_ref, val_ref, cnt_ref,
-            in_buf, out_buf, vh_buf, off_s, loc_s, val_s, cnt_s,
+            raw_ref, bp_ref, comp_ref, vh_ref, off_ref, loc_ref, val_ref, cnt_ref,
+            in_buf, out_buf, vh_buf, bp_s, off_s, loc_s, val_s, cnt_s,
             s_in, s_out, s_vh, s_m,
         ):
             core = jax.lax.axis_index("tc")
+            d_bp = pltpu.make_async_copy(bp_ref, bp_s, s_m.at[0]); d_bp.start(); d_bp.wait()
+            bp_k, bp_v = bp_s[0], bp_s[1]
             sm_mask = jnp.uint32(0x807F807F)
             s_mask, m_mask = jnp.uint32(0x80008000), jnp.uint32(0x007F007F)
             n0, n1 = jnp.uint32(0x000F000F), jnp.uint32(0x00F000F0)
@@ -722,7 +789,7 @@ def build_vechash_kv_v2_compressor(
             )
             e_mask, guard, bad_mask = jnp.uint32(0x7F807F80), jnp.uint32(0x80008000), jnp.uint32(0xF800F800)
             zero_u32, one_u32, ff_u32 = jnp.uint32(0), jnp.uint32(1), jnp.uint32(0xFF)
-            zero_i32 = jnp.int32(0)
+            zero_i32, max_ovf_i32 = jnp.int32(0), jnp.int32(max_ovf_pad)
             idx_2048 = (jax.lax.broadcasted_iota(jnp.int32, (16, 128), 0) << jnp.int32(7)) | jax.lax.broadcasted_iota(jnp.int32, (16, 128), 1)
             c_2048 = jnp.int32(2048)
 
@@ -767,7 +834,7 @@ def build_vechash_kv_v2_compressor(
 
                 # Single scalar check for the ENTIRE 512 KiB chunk (~90% ZERO overflow -> 0 scalar stalls!)
                 has_ovf = jnp.max(ovf_acc.astype(jnp.int32))
-                cur_base = cnt_s[0]
+                cur_base = jnp.minimum(cnt_s[0], max_ovf_i32)
                 for sb in range(subs_per_chunk):
                     sg = ci * n_kv_subs + 2 * sb + is_v
                     off_s[0, sg] = cur_base
@@ -779,7 +846,7 @@ def build_vechash_kv_v2_compressor(
                     for sb in range(subs_per_chunk):
                         sub_loc = 2 * sb + is_v
                         sg = ci * n_kv_subs + sub_loc
-                        off_s[0, sg] = cnt_s[0]
+                        off_s[0, sg] = jnp.minimum(cnt_s[0], max_ovf_i32)
                         r_in_base = sub_loc * 512
                         for p in range(4):
                             w_p = pltpu.bitcast(in_buf[sl, pl.ds(r_in_base + p * 128, 128), :], jnp.uint32)
@@ -800,21 +867,25 @@ def build_vechash_kv_v2_compressor(
                                         vr = vr_q0 + (ll >> jnp.int32(10))
                                         floc = (vr << jnp.int32(10)) | (ll & jnp.int32(1023))
                                         ci_p = cnt_s[0]
-                                        @pl.when(ci_p < jnp.int32(max_ovf_pad))
+                                        @pl.when(ci_p < max_ovf_i32)
                                         def _():
                                             loc_s[ci_p] = floc
                                             val_s[ci_p] = val
+                                        @pl.when(ci_p >= max_ovf_i32)
+                                        def _():
+                                            cnt_s[1] = jnp.int32(1)
                                         cnt_s[0] = ci_p + jnp.int32(1)
                                         m_nxt = jnp.where(idx_2048 == ll, zero_i32, m_cur)
                                         return (m_nxt, jnp.min(jnp.where(m_nxt != zero_i32, idx_2048, c_2048)))
                                     jax.lax.while_loop(cfn, bfn, (miss.astype(jnp.int32), first))
-                        off_s[1, sg] = cnt_s[0]
+                        off_s[1, sg] = jnp.minimum(cnt_s[0], max_ovf_i32)
 
                 return hl0, hv0, hl1, hv1
 
             @pl.loop(0, n_tasks_tc)
             def _(ti):
                 cnt_s[0] = zero_i32
+                cnt_s[1] = zero_i32
                 def dma_in(ci, sl): return pltpu.make_async_copy(raw_ref.at[core, ti, ci], in_buf.at[sl], s_in.at[sl])
                 def dma_out(ci, sl): return pltpu.make_async_copy(out_buf.at[sl], comp_ref.at[core, ti, ci], s_out.at[sl])
                 def dma_vh(ci, sl): return pltpu.make_async_copy(vh_buf.at[sl], vh_ref.at[core, ti, ci], s_vh.at[sl])
@@ -852,7 +923,7 @@ def build_vechash_kv_v2_compressor(
                 dm3 = pltpu.make_async_copy(cnt_s, cnt_ref.at[core, ti, 0], s_m.at[3]); dm3.start()
                 dm0.wait(); dm1.wait(); dm2.wait(); dm3.wait()
 
-        return kernel(kv_raw)
+        return kernel(kv_raw, bp_vec)
     return run
 
 
@@ -860,21 +931,21 @@ def build_vechash_kv_v2_decompressor(
     n_tasks_tc: int,
     n_chunks: int,
     subs_per_chunk: int,
-    base_exp_k: int,
-    base_exp_v: int,
+    base_exp_k: int | None = None,
+    base_exp_v: int | None = None,
     max_ovf_task: int = 256,
 ):
     """Bit-exact streaming `LanePack-KV v2` decompressor (28-op F12 v2 + In-Register 2-Slot VecHash patch)."""
     tc_mesh = pltpu.TensorCoreMesh(axis_name="tc", num_cores=2)
-    bp_k = jnp.uint32((base_exp_k << 23) | (base_exp_k << 7))
-    bp_v = jnp.uint32((base_exp_v << 23) | (base_exp_v << 7))
     n_kv_subs = subs_per_chunk * 2
     raw_rows = n_kv_subs * 512
     comp_rows = n_kv_subs * 192
     total_subs_pad = ((n_chunks * n_kv_subs + 127) // 128) * 128
     max_ovf_pad = ((max_ovf_task + 127) // 128) * 128
 
-    def run(kv_comp, vh_hbm, off_meta, out_loc, out_val):
+    def run(kv_comp, vh_hbm, off_meta, out_loc, out_val, base_exp_k_dyn=None, base_exp_v_dyn=None, *, bp_kv=None):
+        bp_vec = _resolve_bp_kv(base_exp_k, base_exp_v, base_exp_k_dyn, base_exp_v_dyn, bp_kv)
+
         @pl.kernel(
             out_type=pltpu.HBM((2, n_tasks_tc, n_chunks, raw_rows, 128), jnp.bfloat16),
             mesh=tc_mesh,
@@ -882,6 +953,7 @@ def build_vechash_kv_v2_decompressor(
                 pltpu.VMEM((2, comp_rows, 128), jnp.uint32),
                 pltpu.VMEM((2, 80, 128), jnp.uint32),
                 pltpu.VMEM((2, raw_rows // 2, 128), jnp.uint32),
+                pltpu.SMEM((128,), jnp.uint32),
                 pltpu.SMEM((2, total_subs_pad), jnp.int32),
                 pltpu.SMEM((max_ovf_pad,), jnp.int32),
                 pltpu.SMEM((max_ovf_pad,), jnp.uint32),
@@ -893,8 +965,10 @@ def build_vechash_kv_v2_decompressor(
             name=f"lanepack_kv_v2_dec_t{n_tasks_tc}_c{n_chunks}_s{subs_per_chunk}",
             compiler_params=pltpu.CompilerParams(disable_bounds_checks=True, disable_semaphore_checks=True),
         )
-        def kernel(c_ref, vh_ref, off_ref, loc_ref, val_ref, w_ref, in_buf, vh_buf, out_buf, off_s, loc_s, val_s, s_in, s_vh, s_out, s_m):
+        def kernel(c_ref, vh_ref, off_ref, loc_ref, val_ref, bp_ref, w_ref, in_buf, vh_buf, out_buf, bp_s, off_s, loc_s, val_s, s_in, s_vh, s_out, s_m):
             core = jax.lax.axis_index("tc")
+            d_bp = pltpu.make_async_copy(bp_ref, bp_s, s_m.at[0]); d_bp.start(); d_bp.wait()
+            bp_k, bp_v = bp_s[0], bp_s[1]
             sm_mask = jnp.uint32(0x807F807F)
             m_mask, s_mask, e_mask = jnp.uint32(0x007F007F), jnp.uint32(0x80008000), jnp.uint32(0x07800780)
             ff_u32 = jnp.uint32(0xFF)
@@ -902,6 +976,7 @@ def build_vechash_kv_v2_decompressor(
                 jnp.uint32(1), jnp.uint32(3), jnp.uint32(5), jnp.uint32(7),
                 jnp.uint32(8), jnp.uint32(16), jnp.uint32(24),
             )
+            max_ovf_i32 = jnp.int32(max_ovf_pad)
             idx_iota = (jax.lax.broadcasted_iota(jnp.int32, (8, 128), 0) << jnp.int32(7)) | jax.lax.broadcasted_iota(jnp.int32, (8, 128), 1)
 
             def unpack_stream(sl, ci, is_v: int, bp_val, hl0, hv0, hl1, hv1):
@@ -922,7 +997,8 @@ def build_vechash_kv_v2_decompressor(
                             wq = jnp.where(hl1 == tid, hv1, wq)
                             out_buf[sl, pl.ds(ro0 + p * 64 + q * 16, 16), :] = wq
                     sg = ci * n_kv_subs + sub_loc
-                    p0, pe = off_s[0, sg], off_s[1, sg]
+                    p0 = jnp.minimum(off_s[0, sg], max_ovf_i32)
+                    pe = jnp.minimum(off_s[1, sg], max_ovf_i32)
                     @pl.loop(p0, pe)
                     def _(p):
                         loc = loc_s[p]
@@ -960,7 +1036,7 @@ def build_vechash_kv_v2_decompressor(
                 def _(): dma_out(n_chunks - 2, (n_chunks - 2) % 2).wait()
                 dma_out(n_chunks - 1, (n_chunks - 1) % 2).wait()
 
-        return kernel(kv_comp, vh_hbm, off_meta, out_loc, out_val)
+        return kernel(kv_comp, vh_hbm, off_meta, out_loc, out_val, bp_vec)
     return run
 
 
@@ -968,24 +1044,24 @@ def build_lanepack_flash_decode_v2(
     n_tasks_tc: int,
     n_chunks: int,
     subs_per_chunk: int,
-    base_exp_k: int,
-    base_exp_v: int,
-    max_ovf_task: int,
-    scale: float,
+    base_exp_k: int | None = None,
+    base_exp_v: int | None = None,
+    max_ovf_task: int = 256,
+    scale: float = 1.0,
 ):
     """`LanePack-Attention v2` (D=128): 28-op Bit-Aligned `LanePack-F12 v2` + In-Register 2-Slot `VecHash` Patching.
     Eliminates the 35-iteration VMEM RMW `patch_sub_u4` loop on >90% of chunks.
     """
     tc_mesh = pltpu.TensorCoreMesh(axis_name="tc", num_cores=2)
-    bp_k = jnp.uint32((base_exp_k << 23) | (base_exp_k << 7))
-    bp_v = jnp.uint32((base_exp_v << 23) | (base_exp_v << 7))
     n_kv_subs = subs_per_chunk * 2
     comp_rows = n_kv_subs * 192
     total_subs_pad = ((n_chunks * n_kv_subs + 127) // 128) * 128
     max_ovf_pad = ((max_ovf_task + 127) // 128) * 128
     scale_log2e = jnp.float32(scale * 1.4426950408889634)
 
-    def run(q_hbm, kv_comp, vh_hbm, off_meta, out_loc, out_val):
+    def run(q_hbm, kv_comp, vh_hbm, off_meta, out_loc, out_val, base_exp_k_dyn=None, base_exp_v_dyn=None, *, bp_kv=None):
+        bp_vec = _resolve_bp_kv(base_exp_k, base_exp_v, base_exp_k_dyn, base_exp_v_dyn, bp_kv)
+
         @pl.kernel(
             out_type=pltpu.HBM((2, n_tasks_tc, 16, 128), jnp.bfloat16),
             mesh=tc_mesh,
@@ -996,6 +1072,7 @@ def build_lanepack_flash_decode_v2(
                 pltpu.VMEM((256, 128), jnp.uint32),
                 pltpu.VMEM((256, 128), jnp.uint32),
                 pltpu.VMEM((2, 16, 128), jnp.bfloat16),
+                pltpu.SMEM((128,), jnp.uint32),
                 pltpu.SMEM((2, total_subs_pad), jnp.int32),
                 pltpu.SMEM((max_ovf_pad,), jnp.int32),
                 pltpu.SMEM((max_ovf_pad,), jnp.uint32),
@@ -1009,11 +1086,13 @@ def build_lanepack_flash_decode_v2(
             compiler_params=pltpu.CompilerParams(disable_bounds_checks=True, disable_semaphore_checks=True),
         )
         def kernel(
-            q_ref, c_ref, vh_ref, off_ref, loc_ref, val_ref, out_ref,
-            q_buf, c_buf, vh_buf, stage_k, stage_v, o_buf, off_s, loc_s, val_s,
+            q_ref, c_ref, vh_ref, off_ref, loc_ref, val_ref, bp_ref, out_ref,
+            q_buf, c_buf, vh_buf, stage_k, stage_v, o_buf, bp_s, off_s, loc_s, val_s,
             s_kv, s_vh, s_q, s_o, s_m,
         ):
             core = jax.lax.axis_index("tc")
+            d_bp = pltpu.make_async_copy(bp_ref, bp_s, s_m.at[0]); d_bp.start(); d_bp.wait()
+            bp_k, bp_v = bp_s[0], bp_s[1]
             sm_mask = jnp.uint32(0x807F807F)
             m_mask, s_mask, e_mask = jnp.uint32(0x007F007F), jnp.uint32(0x80008000), jnp.uint32(0x07800780)
             ff_u32 = jnp.uint32(0xFF)
@@ -1021,6 +1100,7 @@ def build_lanepack_flash_decode_v2(
                 jnp.uint32(1), jnp.uint32(3), jnp.uint32(5), jnp.uint32(7),
                 jnp.uint32(8), jnp.uint32(16), jnp.uint32(24),
             )
+            max_ovf_i32 = jnp.int32(max_ovf_pad)
             idx_iota = (jax.lax.broadcasted_iota(jnp.int32, (8, 128), 0) << jnp.int32(7)) | jax.lax.broadcasted_iota(jnp.int32, (8, 128), 1)
             total_steps = n_tasks_tc * n_chunks
 
@@ -1028,10 +1108,10 @@ def build_lanepack_flash_decode_v2(
             def dma_vh(step, sl): return pltpu.make_async_copy(vh_ref.at[core, step // n_chunks, step % n_chunks], vh_buf.at[sl], s_vh.at[sl])
             def dma_q(ti, qsl): return pltpu.make_async_copy(q_ref.at[core, ti], q_buf.at[qsl], s_q.at[qsl])
             def dma_o(ti, osl): return pltpu.make_async_copy(o_buf.at[osl], out_ref.at[core, ti], s_o.at[osl])
-            def dma_l(ti, osl): return pltpu.make_async_copy(lse_buf.at[osl], lse_ref.at[core, ti], s_l.at[osl])
 
             def patch_rare_csr(sg, dst_ref):
-                p0, pe = off_s[0, sg], off_s[1, sg]
+                p0 = jnp.minimum(off_s[0, sg], max_ovf_i32)
+                pe = jnp.minimum(off_s[1, sg], max_ovf_i32)
                 @pl.loop(p0, pe)
                 def _(p):
                     loc = loc_s[p]; vr = (loc >> jnp.int32(10)) << jnp.int32(3); sv = loc & jnp.int32(1023)
@@ -1187,7 +1267,7 @@ def build_lanepack_flash_decode_v2(
             def _(): dma_o(n_tasks_tc - 2, (n_tasks_tc - 2) % 2).wait()
             dma_o(n_tasks_tc - 1, (n_tasks_tc - 1) % 2).wait()
 
-        return kernel(q_hbm, kv_comp, vh_hbm, off_meta, out_loc, out_val)
+        return kernel(q_hbm, kv_comp, vh_hbm, off_meta, out_loc, out_val, bp_vec)
     return run
 
 
@@ -1195,21 +1275,19 @@ def build_lanepack_flash_decode_v2_d512(
     n_tasks_tc: int,
     n_chunks: int,
     subs_per_chunk: int,
-    base_exp_k: int,
-    base_exp_v: int,
-    max_ovf_task: int,
-    scale: float,
+    base_exp_k: int | None = None,
+    base_exp_v: int | None = None,
+    max_ovf_task: int = 256,
+    scale: float = 1.0,
     *,
     return_lse: bool = False,
 ):
-    """`LanePack-Attention v2` for Gemma 4 Global `D = 512` (28-op F12 v2 + In-Reg 2-Slot VecHash).
+    """`LanePack-Attention v2` for Global `D = 512` (28-op F12 v2 + In-Reg 2-Slot VecHash).
 
     When `return_lse=True`, returns `(out_f32 [2, n_tasks_tc, 16, 512], lse_f32 [2, n_tasks_tc, 16, 128])`
     for exact online softmax prefix+tail merging in autoregressive LLM decoding.
     """
     tc_mesh = pltpu.TensorCoreMesh(axis_name="tc", num_cores=2)
-    bp_k = jnp.uint32((base_exp_k << 23) | (base_exp_k << 7))
-    bp_v = jnp.uint32((base_exp_v << 23) | (base_exp_v << 7))
     n_kv_subs = subs_per_chunk * 2
     comp_rows = n_kv_subs * 192
     total_subs_pad = ((n_chunks * n_kv_subs + 127) // 128) * 128
@@ -1227,7 +1305,9 @@ def build_lanepack_flash_decode_v2_d512(
         if return_lse else ()
     )
 
-    def run(q_hbm, kv_comp, vh_hbm, off_meta, out_loc, out_val):
+    def run(q_hbm, kv_comp, vh_hbm, off_meta, out_loc, out_val, base_exp_k_dyn=None, base_exp_v_dyn=None, *, bp_kv=None):
+        bp_vec = _resolve_bp_kv(base_exp_k, base_exp_v, base_exp_k_dyn, base_exp_v_dyn, bp_kv)
+
         @pl.kernel(
             out_type=out_spec,
             mesh=tc_mesh,
@@ -1238,6 +1318,7 @@ def build_lanepack_flash_decode_v2_d512(
                 pltpu.VMEM((256, 128), jnp.uint32),
                 pltpu.VMEM((256, 128), jnp.uint32),
                 pltpu.VMEM((2, 16, 512), out_dtype),
+                pltpu.SMEM((128,), jnp.uint32),
                 pltpu.SMEM((2, total_subs_pad), jnp.int32),
                 pltpu.SMEM((max_ovf_pad,), jnp.int32),
                 pltpu.SMEM((max_ovf_pad,), jnp.uint32),
@@ -1253,18 +1334,20 @@ def build_lanepack_flash_decode_v2_d512(
         def kernel(*args):
             if return_lse:
                 (
-                    q_ref, c_ref, vh_ref, off_ref, loc_ref, val_ref, out_ref, lse_ref,
-                    q_buf, c_buf, vh_buf, stage_k, stage_v, o_buf, off_s, loc_s, val_s,
+                    q_ref, c_ref, vh_ref, off_ref, loc_ref, val_ref, bp_ref, out_ref, lse_ref,
+                    q_buf, c_buf, vh_buf, stage_k, stage_v, o_buf, bp_s, off_s, loc_s, val_s,
                     s_kv, s_vh, s_q, s_o, s_m, lse_buf, s_l,
                 ) = args
             else:
                 (
-                    q_ref, c_ref, vh_ref, off_ref, loc_ref, val_ref, out_ref,
-                    q_buf, c_buf, vh_buf, stage_k, stage_v, o_buf, off_s, loc_s, val_s,
+                    q_ref, c_ref, vh_ref, off_ref, loc_ref, val_ref, bp_ref, out_ref,
+                    q_buf, c_buf, vh_buf, stage_k, stage_v, o_buf, bp_s, off_s, loc_s, val_s,
                     s_kv, s_vh, s_q, s_o, s_m,
                 ) = args
                 lse_ref = lse_buf = s_l = None
             core = jax.lax.axis_index("tc")
+            d_bp = pltpu.make_async_copy(bp_ref, bp_s, s_m.at[0]); d_bp.start(); d_bp.wait()
+            bp_k, bp_v = bp_s[0], bp_s[1]
             sm_mask = jnp.uint32(0x807F807F)
             m_mask, s_mask, e_mask = jnp.uint32(0x007F007F), jnp.uint32(0x80008000), jnp.uint32(0x07800780)
             ff_u32 = jnp.uint32(0xFF)
@@ -1272,6 +1355,7 @@ def build_lanepack_flash_decode_v2_d512(
                 jnp.uint32(1), jnp.uint32(3), jnp.uint32(5), jnp.uint32(7),
                 jnp.uint32(8), jnp.uint32(16), jnp.uint32(24),
             )
+            max_ovf_i32 = jnp.int32(max_ovf_pad)
             idx_iota = (jax.lax.broadcasted_iota(jnp.int32, (8, 128), 0) << jnp.int32(7)) | jax.lax.broadcasted_iota(jnp.int32, (8, 128), 1)
             total_steps = n_tasks_tc * n_chunks
 
@@ -1282,7 +1366,8 @@ def build_lanepack_flash_decode_v2_d512(
             def dma_l(ti, osl): return pltpu.make_async_copy(lse_buf.at[osl], lse_ref.at[core, ti], s_l.at[osl])
 
             def patch_rare_csr(sg, dst_ref):
-                p0, pe = off_s[0, sg], off_s[1, sg]
+                p0 = jnp.minimum(off_s[0, sg], max_ovf_i32)
+                pe = jnp.minimum(off_s[1, sg], max_ovf_i32)
                 @pl.loop(p0, pe)
                 def _(p):
                     loc = loc_s[p]; vr = (loc >> jnp.int32(10)) << jnp.int32(3); sv = loc & jnp.int32(1023)
@@ -1439,5 +1524,5 @@ def build_lanepack_flash_decode_v2_d512(
             if return_lse:
                 dma_l(n_tasks_tc - 1, p_last).wait()
 
-        return kernel(q_hbm, kv_comp, vh_hbm, off_meta, out_loc, out_val)
+        return kernel(q_hbm, kv_comp, vh_hbm, off_meta, out_loc, out_val, bp_vec)
     return run

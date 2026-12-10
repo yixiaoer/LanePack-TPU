@@ -138,6 +138,29 @@ def test_hz_cpu_and_tpu_online():
         assert ok, f"TPU online {var} roundtrip mismatch!"
         print(f"      TPU 1,024-Stream Online {var:<5}: b16={int(np.asarray(out[0]))} | bit-exact=True PASS")
 
+    # Verify full [0..255] exponent histogram search on extreme shifted scale (exp ~ 190)
+    w_hi_bf = jnp.asarray(rng.standard_normal((2, n_blk_tc, 1536, 128), dtype=np.float32) * (2.0 ** 60), dtype=jnp.bfloat16)
+    w_hi_u16 = np.asarray(jax.lax.bitcast_convert_type(w_hi_bf, jnp.uint16))
+    out_hi = lp.build_hz_online_encoder_tpu(n_blk_tc, variant="hz224")(w_hi_bf)
+    assert lp.verify_hz_online_roundtrip(w_hi_u16, out_hi, variant="hz224"), "TPU online HZ224 shifted-scale mismatch!"
+    print(f"      TPU Online HZ224 Shifted-Scale (2^60): b16={int(np.asarray(out_hi[0]))} | bit-exact=True PASS")
+
+    # Verify Megacore 2-TC TPU Pallas HZ224 Decoder (BOTH Dense AND 50% Zero-Mantissa Omission)
+    w_dec_dense = _f32_to_bf16_u16(rng.standard_normal((256, 4096), dtype=np.float32) * 0.04)
+    w_dec_sparse = w_dec_dense.copy()
+    w_dec_sparse[rng.random(w_dec_sparse.shape) < 0.50] = np.uint16(0)
+    for lbl, arr in (("Dense", w_dec_dense), ("ZeroSparse50%-ZMO", w_dec_sparse)):
+        cfg = lp.encode_hz224_tpu_shard(arr)
+        dec_fn = jax.jit(lp.build_hz224_decoder_tpu(cfg))
+        dec_args = [jax.device_put(a) for a in lp.hz224_decoder_args(cfg)]
+        dec_u32 = np.asarray(dec_fn(*dec_args))
+        rec_u16 = lp.unpack_hz224_tpu_output(dec_u32, arr.shape[0], arr.shape[1])
+        assert np.array_equal(rec_u16, arr), f"TPU HZ224 Pallas decoder mismatch ({lbl})!"
+        print(
+            f"      TPU Pallas HZ224 Decoder ({lbl:<17}): zmo={str(cfg['zero_sparse']):<5} "
+            f"payload={100*cfg['payload_bytes']/cfg['raw_bytes']:.2f}% | SHA256={_sha256(rec_u16)} PASS"
+        )
+
 
 def test_gemm_fused_mlp_tpu():
     print("[3/4] Testing lanepack.gemm (Persistent Megacore 2-TC RMSNorm + Gate/Up + GeGLU + Down)...")
@@ -282,6 +305,40 @@ def test_kv_and_attention_tpu():
     lse_err = float(np.max(np.abs(np.asarray(lse5, dtype=np.float32)[..., 0] - lse5_ref)))
     assert lse_err < 1e-2, f"LSE mismatch: {lse_err}"
     print(f"      KV v2 (VecHash+F12v2) D=512: ovf={int(np.asarray(cnt5_2)[...,0].sum())} | Attn v2 vs v1 diff=0.0e+00 | LSE err={lse_err:.2e} PASS")
+
+    # --- Dynamic base_exp (single compiled kernel serves multiple exponent scales with 0 recompiles) ---
+    comp_dyn = jax.jit(lp.build_vechash_kv_v2_compressor(n_tasks_tc, n_chunks, subs_per_chunk, max_ovf_task=256))
+    dec_dyn = jax.jit(lp.build_vechash_kv_v2_decompressor(n_tasks_tc, n_chunks, subs_per_chunk, max_ovf_task=256))
+    att_dyn = jax.jit(lp.build_lanepack_flash_decode_v2(n_tasks_tc, n_chunks, subs_per_chunk, max_ovf_task=256, scale=scale128))
+    kv_scaled = (kv_raw.astype(jnp.float32) * 256.0).astype(jnp.bfloat16)
+    bk_s, bv_s = bk + 8, bv + 8
+    c_d1, vh_d1, off_d1, loc_d1, val_d1, _ = comp_dyn(kv_raw, bk, bv)
+    c_d2, vh_d2, off_d2, loc_d2, val_d2, _ = comp_dyn(kv_scaled, bk_s, bv_s)
+    rec_d2 = np.asarray(jax.lax.bitcast_convert_type(dec_dyn(c_d2, vh_d2, off_d2, loc_d2, val_d2, bk_s, bv_s), jnp.uint16))
+    ref_d2 = np.asarray(jax.lax.bitcast_convert_type(kv_scaled, jnp.uint16))
+    assert np.array_equal(rec_d2, ref_d2), "KV v2 dynamic base_exp roundtrip mismatch!"
+    o_d1 = np.asarray(att_dyn(Q_raw, c_d1, vh_d1, off_d1, loc_d1, val_d1, bk, bv), dtype=jnp.float32)
+    assert float(np.max(np.abs(o_d1 - o_v2))) == 0.0, "Dynamic base_exp Attention v2 mismatch!"
+    print("      KV/Attn v2 Dynamic base_exp (0 recompiles across scales): bit-exact=True PASS")
+
+    # --- SMEM Overflow Safety Stress Test (force >max_ovf_task triple collisions -> clamped, 0 OOB crash) ---
+    kv_ovf = np.asarray(kv_raw).copy()
+    # Deliberately set all K/V elements in 400 lanes to an extreme out-of-window exponent to overflow max_ovf_task=128
+    kv_ovf_u16 = np.asarray(jax.lax.bitcast_convert_type(kv_raw, jnp.uint16)).copy()
+    kv_ovf_u16[:, :, :, ::4, :16] = np.uint16(0x0281)
+    kv_ovf_bf = jax.lax.bitcast_convert_type(jnp.asarray(kv_ovf_u16), jnp.bfloat16)
+    comp_sm = jax.jit(lp.build_vechash_kv_v2_compressor(n_tasks_tc, n_chunks, subs_per_chunk, bk, bv, max_ovf_task=128))
+    dec_sm = jax.jit(lp.build_vechash_kv_v2_decompressor(n_tasks_tc, n_chunks, subs_per_chunk, bk, bv, max_ovf_task=128))
+    att_sm = jax.jit(lp.build_lanepack_flash_decode_v2(n_tasks_tc, n_chunks, subs_per_chunk, bk, bv, max_ovf_task=128, scale=scale128))
+    cs_o, vhs_o, offs_o, locs_o, vals_o, cnts_o = comp_sm(kv_ovf_bf)
+    cnts_np = np.asarray(cnts_o)
+    assert int(cnts_np[..., 0].max()) > 128 and int(cnts_np[..., 1].max()) == 1, f"Expected overflow flag=1, got {cnts_np[..., :2]}"
+    n_subs = n_chunks * subs_per_chunk * 2
+    offs_valid = np.asarray(offs_o)[..., :n_subs]
+    assert int(offs_valid.max()) <= 128 and int(offs_valid.min()) >= 0, f"Expected clamped off_meta in [0, 128], got [{offs_valid.min()}, {offs_valid.max()}]"
+    jax.block_until_ready(dec_sm(cs_o, vhs_o, offs_o, locs_o, vals_o))
+    jax.block_until_ready(att_sm(Q_raw, cs_o, vhs_o, offs_o, locs_o, vals_o))
+    print(f"      KV/Attn v2 SMEM Overflow Clamping Stress: true_ovf={int(cnts_np[...,0].max())}, flag=1, max_off={int(offs_valid.max())}<=128 PASS")
 
 
 def main():
