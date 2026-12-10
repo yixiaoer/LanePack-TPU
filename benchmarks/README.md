@@ -30,6 +30,23 @@ Compares four paths on identical BF16 weights (`max|LanePack-v4 - Hand-Pallas| =
 
 *Tile sizing note*: `k_tile = 2048`/`2560` and `h_tile = 512, n_tile_dn = 1024` (`n_panels = 8`) amortize `VecHash`'s 20-row header to `3.9%` (`78.91%` total footprint) and saturate TPU v4 HBM DMA.
 
+### 1.1 Outlier-Rate Crossover (`LanePack-GEMM v3` vs `v4`)
+
+```bash
+python benchmarks/bench_gemm_4path.py --sweep-outliers
+```
+
+Sweeps 14B (`8L`, `3.22 GB`) across pair outlier rates `0.03% -> 0.15% -> 0.50% -> 1.00%` (`max|v4 - Hand-Pallas| == 0.0e+00` everywhere):
+
+| Pair Outlier Rate | `VecHash` In-Reg Hit | `v3` / `v4` HBM | `M=16` `v3` vs **`v4`** (`v4/v3`) | `M=32` `v3` vs **`v4`** (`v4/v3`) | `v4` vs XLA / Hand (`M=16`) |
+|---|---:|---:|---|---|---|
+| `0.03%` (real Gemma-4 regime) | `99.47%` | `75.07%` / `78.91%` | `2.723` vs **`2.780 ms`** (`0.979x`) | `3.253` vs **`2.852 ms`** (**`1.141x`**) | **`1.221x`** / **`1.238x`** |
+| `0.15%` (5x outlier regime) | `96.04%` | `75.31%` / `78.92%` | `6.818` vs **`2.786 ms`** (**`2.447x`**) | `7.362` vs **`3.056 ms`** (**`2.409x`**) | **`1.218x`** / **`1.234x`** |
+| `0.50%` (17x heavy-tail) | `86.49%` | `76.01%` / `79.05%` | `SMEM_OOM` vs **`4.279 ms`** | `SMEM_OOM` vs **`4.886 ms`** | `0.794x` / `0.803x` |
+| `1.00%` (33x extreme tail) | `74.93%` | `77.00%` / `79.41%` | `SMEM_OOM` vs **`41.951 ms`** | `SMEM_OOM` vs **`42.511 ms`** | `0.081x` / `0.082x` |
+
+*Takeaway*: `v4` (`InReg VecHash`) beats `v3` (`CSR-RMW`) by **`2.45x`** at `0.15%` pair outliers and stays bit-exact at `0.50%–1.00%` where `v3` exceeds TPU v4's `1.00 MiB` SMEM limit; above `~0.5%` heavy-tail / zero-sparse rates, switch to `Z0` mode or `LanePack-HZ224`.
+
 ---
 
 ## 2. Online Lossless KV Cache & FlashDecode (`benchmarks/bench_kv_attention_4path.py`)
@@ -64,3 +81,10 @@ Exercises `lanepack.hz.encode_hz224_tpu_shard` and `lanepack.hz.build_hz224_deco
 | Dense LLM | `0.0%` | `65.91%` (`1.52x`) | `71.39%` / `71.96%` | `97.5 GB/s/chip` | **`1.84x`** (`48.17 -> 26.13 ms`) | **`1.38x`** (`6.81 -> 4.95 ms`) |
 | 50% `2:4` Pruned (ZMO) | `50.0%` | `61.65%` (`1.62x`) | **`42.66%`** / `43.33%` (`0` out) | `86.9 GB/s/chip` | **`2.53x`** (`48.52 -> 19.21 ms`) | **`2.21x`** (`6.80 -> 3.07 ms`) |
 | 70% Unstruct Pruned (ZMO) | `70.0%` | `60.28%` (`1.66x`) | **`37.11%`** / `37.76%` | `66.5 GB/s/chip` | **`3.21x`** (`55.67 -> 17.34 ms`) | **`2.51x`** (`6.80 -> 2.71 ms`) |
+
+---
+
+## 4. TPU v4 Bare-Metal VLIW Microarchitecture & Technical Report
+
+- **Bare-metal VLIW codec LCC, `vsetiar` latency, `CMEM` overlap & 32-VREG spill forensics**: See [`benchmarks/microarch/README.md`](./microarch/README.md) and [`benchmarks/microarch/bench_tpu_v4_baremetal_codecs.py`](./microarch/bench_tpu_v4_baremetal_codecs.py) (supports pure-CPU `--analyze-only` mode as well as silicon `tpuasm` mode).
+- **Complete Chinese Technical Report (33 TPU v4-8 experiments)**: See [`docs/technical_report_zh.md`](../docs/technical_report_zh.md).

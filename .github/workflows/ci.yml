@@ -35,9 +35,10 @@ jobs:
           JAX_PLATFORMS: cpu
         run: python tests/test_lanepack_cpu.py
 
-      - name: Run quickstart & streaming checkpoint examples on CPU
+      - name: Run quickstart, streaming checkpoint & microarch schedule checks on CPU
         env:
           JAX_PLATFORMS: cpu
         run: |
           python examples/quickstart_cpu_and_tpu.py
           python examples/real_checkpoint_end2end.py --synthetic
+          python benchmarks/microarch/bench_tpu_v4_baremetal_codecs.py --analyze-only

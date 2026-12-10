@@ -6,6 +6,7 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](./pyproject.toml)
 [![JAX](https://img.shields.io/badge/JAX-Pallas_TPU-teal.svg)](./src/lanepack)
 [![中文文档](https://img.shields.io/badge/%E6%96%87%E6%A1%A3-%E4%B8%AD%E6%96%87_README-green.svg)](./README_zh.md)
+[![Technical Report (ZH)](https://img.shields.io/badge/Report-Technical_Report_ZH-purple.svg)](./docs/technical_report_zh.md)
 
 **LanePack** (Python package `lanepack`, repository `LanePack-TPU`) provides **100% bit-exact lossless (0 ULP, SHA-256 verified, exhaustive over all 65,536 BF16 bit patterns) BFloat16 codecs** and fused Megacore Pallas kernels co-designed for the Google TPU vector architecture: 128-lane VPU, `8x128` 2D vector registers (VREGs), VLIW dual-issue ALU slots, and dual-MXU systolic arrays.
 
@@ -37,6 +38,10 @@ All numbers below are reproduced directly by the four-path benchmarks in [`bench
 - **Zero-Mantissa Omission (`LanePack-HZ224`, 4-Chip TPU v4-8)** — [`bench_hz_pcie_and_ici.py`](./benchmarks/bench_hz_pcie_and_ici.py):
   - 50% `2:4` & 70% pruned weights compress to **`42.7%` / `37.1%`** payload (well below `DFloat11`'s exponent-only Shannon LB of `61.7% / 60.3%`, `SHA-256` exact).
   - Real 4-chip wall-clock speedups: **`2.53x–3.21x`** PCIe+TPU-decode (`87–67 GB/s/chip` Pallas decode) and **`2.21x–2.51x`** 4-chip ICI `AllGather` (`1.84x` PCIe+decode / `1.38x` ICI on dense weights).
+- **TPU v4 Bare-Metal VLIW Microarchitecture & CMEM Overlap** — [`benchmarks/microarch/`](./benchmarks/microarch/README.md):
+  - Hand-scheduled silicon LCC matches static cycle modeling with **`+0.00 cyc`** delta: **`3.50 cyc/VREG`** (`2,457.6 GB/s/chip`, `F12 v2`), `9.00 cyc` (`Radix-11 v2`), `39.00 cyc` (`HZ24 v2`), `62.00 cyc` (`HZ224 v2`), exact **4-cycle** `vsetiar -> vld.iar` latency, and **`128 -> 170.7 MiB`** shared `CMEM` streaming (`99.1%` VPU hidden).
+  - Outlier crossover (`--sweep-outliers`): `LanePack-GEMM v4` beats `v3` by **`~2.45x`** at `0.15%` pair outliers and stays bit-exact (`max|v4-Hand| = 0.0e+00`) at `0.50%–1.00%` where `v3` hits TPU v4's `1.00 MiB` SMEM limit.
+- **Full Technical Report (Chinese)**: See [`docs/technical_report_zh.md`](./docs/technical_report_zh.md) for the complete 33-experiment TPU v4-8 microarchitecture analysis, codec derivations, GRPO capacity-cliff study, and production hardening notes.
 
 *Tile sizing guide*: For optimal `~78.9%` `VecHash` footprint and full HBM saturation, use `n_panels = 8` (`h_tile = 512, n_tile_dn = 1024`), `k_tile = 2048` in `LanePack-GEMM v4`, and `subs_per_chunk >= 4` (`2,048` tokens/chunk) in `LanePack-KV v2`. Smaller tiles amortize the fixed `VecHash` header over fewer elements (e.g. `~83%` at `n_panels = 4`).
 
@@ -90,10 +95,14 @@ python examples/real_checkpoint_end2end.py --model-dir /path/to/checkpoint --max
 # Full TPU verification suite (F12, HZ Dense/ZMO TPU decoder, GEMM v3/v4, KV/Attn v1/v2 + dynamic base_exp + overflow clamping)
 python tests/test_lanepack_tpu.py
 
-# Four-path TPU benchmarks (XLA Native vs Hand-Pallas vs Decompress+XLA vs LanePack Fused)
+# Four-path TPU benchmarks & outlier crossover sweep
 python benchmarks/bench_gemm_4path.py
+python benchmarks/bench_gemm_4path.py --sweep-outliers
 python benchmarks/bench_kv_attention_4path.py
 python benchmarks/bench_hz_pcie_and_ici.py
+
+# Bare-metal TPU v4 VLIW codec schedule verification (CPU analytical mode, or silicon with `tpuasm`)
+python benchmarks/microarch/bench_tpu_v4_baremetal_codecs.py --analyze-only
 ```
 
 ---
@@ -120,11 +129,16 @@ LanePack-TPU/
 ├── examples/
 │   ├── quickstart_cpu_and_tpu.py       # Minimal runnable CPU & TPU example
 │   └── real_checkpoint_end2end.py      # Streaming safetensors real-checkpoint audit & TPU MLP showcase
+├── docs/
+│   └── technical_report_zh.md          # Complete TPU v4 microarchitecture & 33-experiment technical report (ZH)
 └── benchmarks/
-    ├── README.md                       # Verified 4-path TPU v4-8 benchmark tables
-    ├── bench_gemm_4path.py             # 14B/27B/70B 4-path fused MLP benchmark
+    ├── README.md                       # Verified 4-path TPU v4-8 benchmark & outlier crossover tables
+    ├── bench_gemm_4path.py             # 14B/27B/70B 4-path fused MLP benchmark + `--sweep-outliers`
     ├── bench_kv_attention_4path.py     # 8k–32k D=128/D=512 4-path KV & FlashDecode benchmark
-    └── bench_hz_pcie_and_ici.py        # Dense & ZMO TPU decode, PCIe & 4-chip ICI AllGather benchmark
+    ├── bench_hz_pcie_and_ici.py        # Dense & ZMO TPU decode, PCIe & 4-chip ICI AllGather benchmark
+    └── microarch/
+        ├── README.md                   # Bare-metal VLIW LCC, CMEM overlap & 32-VREG spill tables
+        └── bench_tpu_v4_baremetal_codecs.py  # TPU v4 VLIW codec verification (`--analyze-only` & `tpuasm`)
 ```
 
 ---

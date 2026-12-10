@@ -6,6 +6,7 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](./pyproject.toml)
 [![JAX](https://img.shields.io/badge/JAX-Pallas_TPU-teal.svg)](./src/lanepack)
 [![English](https://img.shields.io/badge/Docs-English_README-blue.svg)](./README.md)
+[![技术报告](https://img.shields.io/badge/%E6%8A%80%E6%9C%AF%E6%8A%A5%E5%91%8A-%E4%B8%AD%E6%96%87%E5%AE%8C%E6%95%B4%E7%89%88-purple.svg)](./docs/technical_report_zh.md)
 
 **LanePack**（Python 包名 `lanepack`，仓库名 `LanePack-TPU`）是一套面向 Google TPU 向量微架构的 **100% 比特级无损（0 ULP、SHA-256 严格一致、全部 65,536 种 BF16 位模式穷举通过）BFloat16 压缩与计算融合库**，围绕 TPU 的 128-lane VPU、`8×128` 二维向量寄存器（VREG）、VLIW 双发射 ALU 与双 MXU 脉动阵列协同设计。
 
@@ -37,6 +38,10 @@
 - **零尾数省略（`LanePack-HZ224`，4 芯片 TPU v4-8）** — [`bench_hz_pcie_and_ici.py`](./benchmarks/bench_hz_pcie_and_ici.py)：
   - 50% `2:4` 与 70% 剪枝权重有效负载压至 **`42.7%` / `37.1%`**（远破 `DFloat11` 仅压指数香农下界 `61.7% / 60.3%`，`SHA-256` 严格一致）。
   - 真实 4 芯片端到端挂钟加速：**`2.53×–3.21×`** PCIe+TPU 解码（Pallas 解码 `87–67 GB/s/chip`），**`2.21×–2.51×`** 4 芯片 ICI `AllGather`（稠密权重上为 `1.84×` PCIe+解码 / `1.38×` ICI）。
+- **TPU v4 裸机 VLIW 微架构反演与 CMEM 流式重叠** — [`benchmarks/microarch/`](./benchmarks/microarch/README.md)：
+  - 全部 5 套手写 VLIW 解码内核硅片实测与静态周期模型偏差严格 **`+0.00 cyc`**：**`3.50 cyc/VREG`**（`2,457.6 GB/s/chip`，`F12 v2`）、`9.00 cyc`（`Radix-11 v2`）、`39.00 cyc`（`HZ24 v2`）、`62.00 cyc`（`HZ224 v2`）；精确锁定 **`vsetiar -> vld.iar` 4 周期**延迟与 **`128 -> 170.7 MiB`** 共享 `CMEM` 流式重叠（隐藏 `99.1%` VPU 解码）。
+  - 离群率交叉（`--sweep-outliers`）：`0.15%` 离群率下 `LanePack-GEMM v4` 反超 `v3` 达 **`~2.45×`**，并在 `0.50%–1.00%`（`v3` 触发 `1.00 MiB` SMEM OOM）下保持 `max|v4-Hand| = 0.0e+00` 逐比特精确。
+- **完整中文技术报告**：详见 [`docs/technical_report_zh.md`](./docs/technical_report_zh.md)，完整记录 33 项 TPU v4-8 硅片实验、微架构反演、编解码推导、GRPO 容量悬崖与生产级安全加固。
 
 *Tile 尺寸建议*：`LanePack-GEMM v4` 推荐 `n_panels = 8`（`h_tile = 512, n_tile_dn = 1024`）与 `k_tile = 2048`，`LanePack-KV v2` 推荐 `subs_per_chunk >= 4`（`2,048` tokens/chunk），以将 `VecHash` 固定头部摊薄至 `3.9%`（总占用 `78.9%`）并打满 HBM 带宽；过小 Tile（如 `n_panels = 4`）会使固定头部占比升至约 `83%`。
 
@@ -90,10 +95,14 @@ python examples/real_checkpoint_end2end.py --model-dir /path/to/checkpoint --max
 # 全模块 TPU 真机验证套件（含 HZ 稠密/ZMO TPU 解码器、动态 base_exp 与 SMEM 溢出截断压测）
 python tests/test_lanepack_tpu.py
 
-# 三组四路径公平基准（XLA Native / 手写 Pallas / 解压回 HBM+XLA / LanePack 融合）
+# 三组四路径公平基准与离群率交叉扫描
 python benchmarks/bench_gemm_4path.py
+python benchmarks/bench_gemm_4path.py --sweep-outliers
 python benchmarks/bench_kv_attention_4path.py
 python benchmarks/bench_hz_pcie_and_ici.py
+
+# TPU v4 裸机 VLIW 解码调度校验（纯 CPU 静态分析模式，或配置 `tpuasm` 后跑硅片模式）
+python benchmarks/microarch/bench_tpu_v4_baremetal_codecs.py --analyze-only
 ```
 
 ---
@@ -120,11 +129,16 @@ LanePack-TPU/
 ├── examples/
 │   ├── quickstart_cpu_and_tpu.py       # 最小可运行 CPU / TPU 示例
 │   └── real_checkpoint_end2end.py      # 流式 safetensors 真实权重审计与 TPU MLP 示例
+├── docs/
+│   └── technical_report_zh.md          # 完整 TPU v4 微架构与 33 项真机实验技术报告（中文）
 └── benchmarks/
-    ├── README.md                       # 4 芯片 TPU v4-8 四路径实测结果汇总表
-    ├── bench_gemm_4path.py             # 14B/27B/70B 四路径融合 MLP 基准
+    ├── README.md                       # 4 芯片 TPU v4-8 四路径实测与离群率交叉汇总表
+    ├── bench_gemm_4path.py             # 14B/27B/70B 四路径融合 MLP 基准（含 `--sweep-outliers`）
     ├── bench_kv_attention_4path.py     # 8k–32k D=128/D=512 四路径 KV 与 FlashDecode 基准
-    └── bench_hz_pcie_and_ici.py        # 稠密与 ZMO TPU 解码、PCIe 及 4 芯片 ICI 基准
+    ├── bench_hz_pcie_and_ici.py        # 稠密与 ZMO TPU 解码、PCIe 及 4 芯片 ICI 基准
+    └── microarch/
+        ├── README.md                   # 裸机 VLIW LCC、CMEM 重叠与 32-VREG 溢出实测表
+        └── bench_tpu_v4_baremetal_codecs.py  # TPU v4 裸机 VLIW 解码校验（`--analyze-only` 与 `tpuasm`）
 ```
 
 ---

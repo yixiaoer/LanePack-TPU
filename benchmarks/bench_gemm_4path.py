@@ -12,6 +12,7 @@ bandwidth (GB/s), HBM footprint, and speedups relative to BOTH XLA Native and Ha
 Usage:
   python benchmarks/bench_gemm_4path.py
   python benchmarks/bench_gemm_4path.py --models 14B 27B 70B --batch-sizes 16 32 64
+  python benchmarks/bench_gemm_4path.py --sweep-outliers
 """
 
 from __future__ import annotations
@@ -332,7 +333,7 @@ def build_f12v2_unpack_to_hbm(n_n: int, n_k: int, n_ksub: int, n_panels: int):
     return _run
 
 
-def run_model(tag: str, batch_sizes: list[int], outlier_rate: float) -> None:
+def run_model(tag: str, batch_sizes: list[int], outlier_rate: float, *, include_unpack: bool = True) -> None:
     d_model, d_ff, n_layers, kt_gu, h_t, kt_dn, n_dn = MODEL_SPECS[tag]
     dev0 = jax.devices()[0]
     rng = np.random.default_rng(1300 + d_model)
@@ -362,6 +363,11 @@ def run_model(tag: str, batch_sizes: list[int], outlier_rate: float) -> None:
         enc_gu_v3.append(eg3); enc_dn_v3.append(ed3)
         enc_gu_v4.append(eg4); enc_dn_v4.append(ed4)
 
+    tot_out = sum(e["tot_outliers"] for e in enc_gu_v4) + sum(e["tot_outliers"] for e in enc_dn_v4)
+    tot_inreg = sum(e["tot_inreg"] for e in enc_gu_v4) + sum(e["tot_inreg"] for e in enc_dn_v4)
+    tot_coll = sum(e["tot_coll"] for e in enc_gu_v4) + sum(e["tot_coll"] for e in enc_dn_v4)
+    inreg_pct = 100.0 * tot_inreg / max(1, tot_out)
+
     pw_xla = tuple(jax.device_put(jnp.asarray(p, dtype=jnp.bfloat16), dev0) for p in pre_ws)
     g_xla = tuple(jax.device_put(w, dev0) for w in g_list)
     u_xla = tuple(jax.device_put(w, dev0) for w in u_list)
@@ -378,7 +384,11 @@ def run_model(tag: str, batch_sizes: list[int], outlier_rate: float) -> None:
 
     pct_v3 = 100.0 * (b_gu3 + b_dn3) / raw_bytes_total
     pct_v4 = 100.0 * (b_gu4 + b_dn4) / raw_bytes_total
-    print(f"  HBM Weight Footprint: Raw=100.0% | LanePack-v3={pct_v3:.2f}% | LanePack-v4={pct_v4:.2f}%", flush=True)
+    print(
+        f"  HBM Weight Footprint: Raw=100.0% | LanePack-v3={pct_v3:.2f}% | LanePack-v4={pct_v4:.2f}% | "
+        f"VecHash in-reg={inreg_pct:.2f}% (coll={tot_coll:,}/{tot_out:,})",
+        flush=True,
+    )
 
     # Path 3 unpack-to-HBM kernels (one per weight shape)
     upk_gu = build_f12v2_unpack_to_hbm((d_ff // 2) // h_t, d_model // kt_gu, kt_gu // 128, (2 * h_t) // 128)
@@ -414,10 +424,11 @@ def run_model(tag: str, batch_sizes: list[int], outlier_rate: float) -> None:
 
     for M in batch_sizes:
         x_in = jax.device_put(jnp.asarray(rng.standard_normal((M, d_model), dtype=np.float32) * 0.5, dtype=jnp.bfloat16), dev0)
+        rate_tag = int(round(outlier_rate * 1e4))
 
-        k_hand = build_uncompressed_pallas_mlp_kernel(M, d_model, d_ff, kt_gu, h_t, kt_dn, n_dn, name=f"hand_{tag}_M{M}")
-        k_v3 = lp.build_fused_mlp_kernel(M, d_model, d_ff, kt_gu, h_t, kt_dn, n_dn, gns3, gmp3, dns3, dmp3, name=f"v3_{tag}_M{M}", vechash=False)
-        k_v4 = lp.build_fused_mlp_kernel(M, d_model, d_ff, kt_gu, h_t, kt_dn, n_dn, gns4, gmp4, dns4, dmp4, name=f"v4_{tag}_M{M}", vechash=True)
+        k_hand = build_uncompressed_pallas_mlp_kernel(M, d_model, d_ff, kt_gu, h_t, kt_dn, n_dn, name=f"hand_{tag}_M{M}_r{rate_tag}")
+        k_v3 = lp.build_fused_mlp_kernel(M, d_model, d_ff, kt_gu, h_t, kt_dn, n_dn, gns3, gmp3, dns3, dmp3, name=f"v3_{tag}_M{M}_r{rate_tag}", vechash=False)
+        k_v4 = lp.build_fused_mlp_kernel(M, d_model, d_ff, kt_gu, h_t, kt_dn, n_dn, gns4, gmp4, dns4, dmp4, name=f"v4_{tag}_M{M}_r{rate_tag}", vechash=True)
 
         @jax.jit
         def run_hand_l0(x, pwt, gr, dr, li):
@@ -445,25 +456,43 @@ def run_model(tag: str, batch_sizes: list[int], outlier_rate: float) -> None:
 
         y_xla = np.asarray(xla_l0(x_in, pw_xla[0], g_xla[0], u_xla[0], d_xla[0]), dtype=np.float32)
         y_hand = np.asarray(run_hand_l0(x_in, pw_tile, gu_raw, dn_raw, li_vecs[0]), dtype=np.float32)
-        y_v3 = np.asarray(run_v3_l0(x_in, pw_tile, gu_w3, dn_w3, li_vecs[0]), dtype=np.float32)
         y_v4 = np.asarray(run_v4_l0(x_in, pw_tile, gu_w4, dn_w4, li_vecs[0]), dtype=np.float32)
 
         diff_v4_hand = float(np.max(np.abs(y_v4 - y_hand)))
-        diff_v3_hand = float(np.max(np.abs(y_v3 - y_hand)))
         rel_v4_xla = float(np.linalg.norm(y_v4 - y_xla) / (np.linalg.norm(y_xla) + 1e-12))
-        assert diff_v4_hand == 0.0 and diff_v3_hand == 0.0, f"Bit-exact parity failed: v3={diff_v3_hand}, v4={diff_v4_hand}"
+        assert diff_v4_hand == 0.0, f"Bit-exact parity failed for v4: {diff_v4_hand}"
 
         t_xla = bench_ms(xla_stack, (x_in, pw_xla, g_xla, u_xla, d_xla))
         t_hand = bench_ms(run_hand, (x_in, pw_tile, gu_raw, dn_raw, li_vecs))
-        t_upk = bench_ms(unpack_hbm_plus_xla, (x_in, pw_xla, gu_w3[0], gu_w3[1], dn_w3[0], dn_w3[1], g_xla, u_xla, d_xla))
-        t_v3 = bench_ms(run_v3, (x_in, pw_tile, gu_w3, dn_w3, li_vecs))
-        t_v4 = bench_ms(run_v4, (x_in, pw_tile, gu_w4, dn_w4, li_vecs))
+        t_upk = bench_ms(unpack_hbm_plus_xla, (x_in, pw_xla, gu_w3[0], gu_w3[1], dn_w3[0], dn_w3[1], g_xla, u_xla, d_xla)) if include_unpack else None
 
+        t_v3 = None
+        v3_status = None
+        try:
+            y_v3 = np.asarray(run_v3_l0(x_in, pw_tile, gu_w3, dn_w3, li_vecs[0]), dtype=np.float32)
+            diff_v3_hand = float(np.max(np.abs(y_v3 - y_hand)))
+            assert diff_v3_hand == 0.0, f"Bit-exact parity failed for v3: {diff_v3_hand}"
+            t_v3 = bench_ms(run_v3, (x_in, pw_tile, gu_w3, dn_w3, li_vecs))
+        except Exception as exc:
+            msg = str(exc).lower()
+            if any(k in msg for k in ("smem", "scalar memory", "out of memory", "resource", "allocated")):
+                v3_status = "SMEM_OOM (>1.00 MiB)"
+            else:
+                v3_status = f"ERR ({type(exc).__name__})"
+
+        t_v4 = bench_ms(run_v4, (x_in, pw_tile, gu_w4, dn_w4, li_vecs))
         gbps_v4 = (raw_bytes_total / 1e9) / (t_v4 / 1e3)
+        upk_s = f" | Unpack+XLA={t_upk:6.3f}ms" if t_upk is not None else ""
+        if t_v3 is not None:
+            v3_s = f"v3={t_v3:6.3f}ms"
+            v4v3_s = f" | v4/v3={t_v3/t_v4:.3f}x"
+        else:
+            v3_s = f"v3={v3_status}"
+            v4v3_s = ""
         print(
-            f"  M={M:2d} | XLA={t_xla:6.3f}ms | Hand-Pallas={t_hand:6.3f}ms | Unpack+XLA={t_upk:6.3f}ms | "
-            f"v3={t_v3:6.3f}ms | v4={t_v4:6.3f}ms ({gbps_v4:6.1f} GB/s) | "
-            f"v4 vs XLA={t_xla/t_v4:.3f}x | v4 vs Hand={t_hand/t_v4:.3f}x | "
+            f"  M={M:2d} | XLA={t_xla:6.3f}ms | Hand-Pallas={t_hand:6.3f}ms{upk_s} | "
+            f"{v3_s} | v4={t_v4:6.3f}ms ({gbps_v4:6.1f} GB/s) | "
+            f"v4 vs XLA={t_xla/t_v4:.3f}x | v4 vs Hand={t_hand/t_v4:.3f}x{v4v3_s} | "
             f"max|v4-Hand|={diff_v4_hand:.1e} | relL2(XLA)={rel_v4_xla:.2e}",
             flush=True,
         )
@@ -472,13 +501,34 @@ def run_model(tag: str, batch_sizes: list[int], outlier_rate: float) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--models", nargs="+", default=["14B", "27B", "70B"], choices=list(MODEL_SPECS))
-    ap.add_argument("--batch-sizes", nargs="+", type=int, default=[16, 32, 64])
+    ap.add_argument("--models", nargs="+", default=None, choices=list(MODEL_SPECS))
+    ap.add_argument("--batch-sizes", nargs="+", type=int, default=None)
     ap.add_argument("--outlier-rate", type=float, default=0.0003)
+    ap.add_argument(
+        "--sweep-outliers",
+        action="store_true",
+        help="Run v3 (CSR-RMW) vs v4 (InReg VecHash) outlier crossover across 0.03%%, 0.15%%, 0.50%%, 1.00%%.",
+    )
+    ap.add_argument(
+        "--outlier-rates",
+        nargs="+",
+        type=float,
+        default=[0.0003, 0.0015, 0.0050, 0.0100],
+        help="Pair outlier rates used when --sweep-outliers is set.",
+    )
     args = ap.parse_args()
     print(f"LanePack-GEMM 4-Path Benchmark | devices={jax.devices()}", flush=True)
-    for m in args.models:
-        run_model(m, args.batch_sizes, args.outlier_rate)
+    if args.sweep_outliers:
+        models = args.models if args.models is not None else ["14B"]
+        batch_sizes = args.batch_sizes if args.batch_sizes is not None else [16, 32]
+        for m in models:
+            for rate in args.outlier_rates:
+                run_model(m, batch_sizes, rate, include_unpack=False)
+    else:
+        models = args.models if args.models is not None else ["14B", "27B", "70B"]
+        batch_sizes = args.batch_sizes if args.batch_sizes is not None else [16, 32, 64]
+        for m in models:
+            run_model(m, batch_sizes, args.outlier_rate, include_unpack=True)
 
 
 if __name__ == "__main__":
