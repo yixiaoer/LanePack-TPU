@@ -2,23 +2,23 @@
 
 **项目名称**：LanePack（Hardware-Aware Lossless Tensor Compression, Fused Computation, and Communication Acceleration on TPUs）
 **实验硬件平台**：Google Cloud TPU v4-8（4 芯片，8 TensorCore，单芯片 32 GiB HBM，单芯片 128 MiB Megacore Shared CMEM，`2×2` 环形 ICI 互联）
-**验证基准模型**：`google/gemma-4-E2B-it`（全量 567 个 2D BF16 张量、完整 4 阶段 GSM8K GRPO 闭环）及 14B / 27B / 70B 尺寸多层堆叠基准
+**验证基准模型**：真实权重 `google/gemma-4-E2B-it`（全量 567 个 2D BF16 张量、4 芯片 GSM8K GRPO 闭环与单芯片 35 层自回归解码）及合成 14B / 27B / 70B 维度多层 MLP 堆叠与合成 `8k–32k` KV 基准
 **代码与复现入口**：统一 Python 包 [`src/lanepack/`](../src/lanepack/)、四路径公平基准 [`benchmarks/`](../benchmarks/README.md)、微架构反演基准 [`benchmarks/microarch/`](../benchmarks/microarch/README.md) 与真机测试套件 [`tests/`](../tests/)
 
 ---
 
 ## 摘要与核心工程结论
 
-大模型训练、强化学习（GRPO / PPO）与长上下文推理正日益受限于存储容量、片内 HBM 带宽、跨芯片 ICI 通信及主机 PCIe 传输。有损量化（INT8 / INT4 / FP8）虽然压缩比高，但会改变数值分布、引入校准依赖，在强化学习策略梯度更新与高精度推理链路中往往不可接受。另一方面，学术界现有的无损 BF16 压缩方案——如面向 GPU 稠密权重的 `DFloat11`、`ZipServ`（ASPLOS 2026），以及面向 KV Cache 的 `GAAC`（arXiv:2610.38210）、`SplitZip`（arXiv:2605.01708）与 `ZipFusion`（arXiv:2610.33719）——普遍依赖离线哈夫曼建树、片上 SRAM 查表或 GPU Warp 级位图指令，既无法适配 TPU 独特的 128-lane VPU / VLIW 架构，也难以兼顾片上高速在线无损压缩。
+大模型训练、强化学习（GRPO / PPO）与长上下文推理正日益受限于存储容量、片内 HBM 带宽、跨芯片 ICI 通信及主机 PCIe 传输。有损量化（INT8 / INT4 / FP8）虽然压缩比高，但会改变数值分布、引入校准依赖，在强化学习策略梯度更新与高精度推理链路中往往不可接受。另一方面，学术界与工业界现有的无损 BF16 压缩方案——如面向 GPU 稠密权重的 `DFloat11`（NeurIPS 2025）、`ZipServ`（ASPLOS 2026）、定长 12-bit 连续打包的 `NyoomFloat12`（`NF12`, 2026）与 Hopper SMEM 哈夫曼融合算子 `Unweight`（2026），以及面向 KV Cache 的 `GAAC`（arXiv:2610.38210）、`SplitZip`（arXiv:2605.01708）与 `ZipFusion`（arXiv:2610.33719）——普遍依赖离线哈夫曼查表、片上 SRAM LUT 或 GPU Warp 级分支回查，并未针对 TPU 独特的 128-lane VPU / 非对称双发射 VLIW / 32-VREG 约束进行指令级与异常值机制协同设计。
 
-**LanePack**（Lane-aware Packing）从 TPU v4 的真实微架构特性出发，通过裸汇编反演（`tpuasm 0.3.0` + 硬件周期计数器 `KernelClock` LCC + 静态发射模型）与全栈系统实测，建立了一套覆盖 **编码格式—片上融合算子—多卡通信—端到端训练与解码闭环** 的无损 BF16 压缩协同体系。本报告完整记录 33 项真机硅片实验（`Exp 1` – `Exp 13b`）以及面向开源发布的生产级安全加固与四路径公平基准复现，核心结论如下：
+**LanePack**（Lane-aware Packing）从 TPU v4 的真实微架构特性出发，通过裸汇编探针（`tpuasm 0.3.0` + 硬件周期计数器 `KernelClock` LCC + 静态发射模型）与全栈系统实测，探索面向宽向量静态调度加速器的 **ISA 感知无损编码格式—异常值处理—执行流水线协同设计**。本报告记录 33 项真机实验（`Exp 1` – `Exp 13b`）以及面向公开仓库的安全加固、消融实验与四路径基准复现，严格区分硬件测试范围（单 TensorCore / 单芯片 2-TC Megacore / 4 芯片 TPU v4-8）、负载口径（合成维度 vs 真实权重）与三层级正确性（Codec 比特无损 / Kernel 比特一致 / 模型级等价），核心结论如下：
 
-1. **硬件-编码帕累托分界**：在 TPU v4 上不存在“单一编码通吃所有数据路径”的方案。单芯片 `1 TB/s` HBM 算子层要求解码预算 `<= 5.3 cyc/VREG`，固定 12-bit 零查表布局 **`LanePack-F12`** 是硬件最优解；而在主机 PCIe、跨片 ICI 及稀疏/多模态权重存储路径上，三层零查表列偏移编码 **`LanePack-HZ224`** 凭借零尾数省略显著突破 75% 固定码长天花板及 `DFloat11` 仅压指数的香农下界。
-2. **ISA 驱动的裸机微架构突破（`Exp 12a`）**：基于对 TPU v4 全部 573 条指令形态与 VLIW 发射模型的分析，我们确认了 `va0`/`va1` 槽位非对称性（移位仅限 `va1`）、`vcvt.f32.s32(T=0xffffffff)` 硬件截断取整以及 `vsetiar -> vld.iar` 精确 4 周期流水延迟规律；由此提出比特对齐 **`LanePack-F12 v2`**（32→28 VALU 算子，裸机实测 **`3.50 cyc/VREG/TC` = `2,457.6 GB/s/chip`**，较 v1 提速 `+14.3%`）与 16 行统一单次补水 **`LanePack-HZ224 v2`**（`76.0 → 62.0 cyc/VREG`，`138.7 GB/s/chip`，`+22.6%`）及零停顿 **`LanePack-HZ24 v2`**（`50.0 → 39.0 cyc/VREG`，`220.6 GB/s/chip`，`+28.2%`）——全部 5 套手写编解码内核与静态周期模型实测偏差严格 **`+0.00` 周期**；并实测验证了 128 MiB Megacore Shared `CMEM`（`0.500 cyc/KiB = 4,301 GB/s/chip`）与 `LanePack-F12 v2` 的片上流式重叠（`99.1%` VPU 周期完全隐藏，将 128 MiB CMEM 等效扩容为 `170.7 MiB` 无损 BF16）。
-3. **突破 TPU v4 `1 TB/s` 物理 HBM 带宽墙、寄存器溢出治理与 `InReg-VecHash` 离群稳健性（`Exp 11c, 12b, 12c, 13a`）**：持久化融合算子 **`LanePack-GEMM`**（单核融合 `RMSNorm + Gate/Up + GeGLU + Down`）结合 `tpuasm` 溢出取证提出的连续布局 `VMEM((8, M, 128), f32)` 累加器（`Arch2`，14B `M=64` 削减 `-853` 条 `vld/vst`）、比特对齐 28-op **`LanePack-F12 v2`**（Mosaic 实测位运算指令精准削减 `-12.5%`：`4,100 → 3,588` 条）与单 DMA 寄存器内 1-Slot **`VecHash` (`v4`)**，在 14B/27B/70B（`0.03%` 真实匹配离群率、`max|v4 - Hand-Pallas| = 0.0e+00` 逐比特等价、`78.91%` 体积）四路径基准上实测达 **`1.18×–1.22×` (`M=16`)、`1.15×–1.19×` (`M=32`)、`1.03×–1.16×` (`M=64`) vs XLA Native** 以及 **`1.23×–1.25×` / `1.20×–1.21×` / `1.08×–1.10×` vs 手写非压缩 Pallas**（有效带宽 `1,011–1,193 GB/s`），并在 `0.15%` 高离群分布下领先 `CSR-RMW (v3)` 达 **`2.45×`**。
-4. **双槽寄存器内 `VecHash` 补丁全面反超手写原生非压缩 FlashDecode（`Exp 12d` + 四路径基准）**：针对初版 `LanePack-KV/Attention v1` 受制于逐块 `jnp.min` 标量停顿与 VMEM 读改写补丁循环的根因，提出 **2 槽 `(16, 128)` 寄存器内 `VecHash` + `LanePack-F12 v2`**（`LanePack-KV v2` / `LanePack-Attention v2`）：在寄存器解包后 1 周期内原位修补 `99.94%` 异常值（`1.07 GB` 仅 `143–147` 个三重碰撞回退），将 100% 片上零 CPU 在线无损 KV 压缩速率推升 **`6.87×`**（`27.9 → 190.4–192.1 GB/s`，`EXACT=True`），并以 **`diff = 0.0e+00` 比特等价输出和 `-21.1%` HBM 显存**在全部上下文长度与头维度上稳定反超同构手写非压缩 FlashDecode：`D=128` 达 **`1.094×–1.097×` (`8k`) / `1.152×–1.153×` (`16k`) / `1.196×–1.200×` (`32k`, `865–872 GB/s`)**，`D=512` (`32k`) 达 **`1.174×–1.178×` (`849–852 GB/s`)**，兑现 `1/0.7892 = 1.267×` 物理屋顶的 `93%–95%`（较带掩码自回归 XLA 提速约 `4.0×`，较无掩码连续 16-Q/head `einsum` XLA 在 `D=128 32k` 提速 `1.31×`、在 `D=512 32k` 为 `0.97×`，较解压回 HBM + XLA 提速 `5.51×–7.80×`）。
-5. **零尾数省略突破 `DFloat11` 香农极限（`Exp 10g` + TPU `HZ224` 生产解码器）**：在真实 Gemma 4 E2B 多模态 Audio FFN（`39.4%` `+0.0`）、50% `2:4` 结构化剪枝与 70% 非结构化剪枝权重上，`LanePack-HZ224` 实现 **0 异常值、100% SHA-256 一致、`37.1%–54.0%` 有效体积**，实测 4 芯片挂钟加速达 **PCIe+TPU 解码 `1.77×–3.21×`**、**4 芯片 ICI `AllGather` `1.82×–2.51×`**，全面超越 `DFloat11` 仅压缩指数的零开销理论上限（`1.61×–1.74×`）。
-6. **真实 4 芯片 Gemma 4 E2B GRPO 与 35 层自回归解码闭环（`Exp 9d–9g, 13b`）**：在完整 4 阶段 GRPO 闭环中（`max|ref_logp_diff| = 0.0`），将迭代耗时从 Native `5.844 s` 压至 `3.037 s`（`1.924×`，含连续分桶 `1.723×` + 压缩净贡献 `1.117×`）；在官方 `full-core` `B=48/56` 容量悬崖点上，无损压缩实现 HBM 零传输常驻（`ref_tr = 0.000 s`），拿下 **`1.20×–1.23×`** 纯容量悬崖净加速并将常驻吞吐提升 **`+38.8%`**（`12.44 → 17.26 seq/s`）。在真实 `google/gemma-4-E2B-it` 全 35 层自回归解码中，实现 `512/512 (100%)` 贪婪生成逐 token 一致，并在 `B=16/32, P=32k` 相对官方 XLA 提速 **`1.44×`**、相对强手写非压缩 FlashDecode 提速 **`1.095×–1.133×`**（节省 `1.30–1.97 GB` 活跃 HBM）。
+1. **硬件-编码帕累托分界**：在 TPU v4 上不存在“单一编码通吃所有数据路径”的方案。在单芯片 `~1 TB/s` HBM 算子层，解码预算约为 `<= 5.3 cyc/VREG`，在已探索的编解码设计空间内，定长 12-bit 零查表纵向布局 **`LanePack-F12 v2`** 具备最低解码成本与最优 HBM 隐藏能力；而在主机 PCIe、跨片 ICI 及零稀疏权重存储路径上，三层零查表列偏移编码 **`LanePack-HZ224`** 结合零尾数省略可进一步压低传输字节数。
+2. **ISA 驱动的裸机微架构实测与 `NF12` 连续布局消融（`Exp 12a` + 8 内核实测）**：基于对 TPU v4 全部 573 条指令形态与 VLIW 发射模型的分析，确认了 `va0`/`va1` 槽位非对称性（移位仅限 `va1`）、`vcvt.f32.s32(T=0xffffffff)` 硬件截断取整以及 `vsetiar -> vld.iar` 精确 4 周期流水延迟规律。实测表明：在 TPU v4 上紧凑手调的**连续 96-bit `NF12` 风格解包**需要 39 条 VALU / 12 次移位 / 7 个常量 VREG = **`5.00 cyc/VREG/TC`（`1,720.3 GB/s/chip`）**（尚不含异常值回查）；纵向跨 4 VREG 打包 **`LanePack-F12 v1`** 降至 `4.00 cyc/VREG`，比特对齐 **`LanePack-F12 v2`** 进一步压至 28 条 VALU / 8 次移位 / 5 个常量 VREG = **`3.50 cyc/VREG/TC`（`2,457.6 GB/s/chip`，较连续 `NF12` 风格高 `1.43×`）**；配合 `F12 v2` 在线编码（`3.75 cyc`）、`F12 Z0`（`6.00 cyc`）、`Radix-11 v2`（`9.00 cyc`）、`HZ24 v2`（`39.00 cyc`）与 `HZ224 v2`（`62.00 cyc`），**全部 8 套手写内核在单 TC 真机上与静态周期模型偏差严格 `+0.00` 周期**；并验证了 128 MiB Megacore Shared `CMEM`（`0.500 cyc/KiB = 4,301 GB/s/chip`）与 `F12 v2` 的片上流式重叠（`99.1%` VPU 周期隐藏，等效容量 `170.7 MiB`）。
+3. **提升有效权重带宽、寄存器溢出治理与 `InReg-VecHash` 离群稳健性（`Exp 11c, 12b, 12c, 13a` + 合成四路径复测）**：单芯片 2-TC 持久化融合算子 **`LanePack-GEMM`**（单核融合 `RMSNorm + Gate/Up + GeGLU + Down`）结合 `tpuasm` 溢出取证提出的连续布局 `VMEM((8, M, 128), f32)` 累加器（`Arch2`，14B `M=64` 削减 `-853` 条 `vld/vst`）、比特对齐 28-op **`LanePack-F12 v2`** 与单 DMA 寄存器内 1-Slot **`VecHash` (`v4`)**，在合成 14B/27B/70B 维度 MLP 堆叠（单芯片 2-TC、`0.03%` 离群对率、`max|v4 - Hand-Pallas| = 0.0e+00`、`78.91%` 权重占用）上实测达 **`1.16×–1.18×` (`M=16`)、`1.13×–1.15×` (`M=32`)、`1.03×` (`M=64`) vs XLA Native**，以及 **`1.22×–1.24×` / `1.20×–1.21×` / `1.08×–1.09×` vs 手写非压缩 Pallas**（`M=16` 下 Effective Weight Bandwidth `1,091–1,154 GB/s`，估算物理压缩权重读取流 `~861–911 GB/s`，逼近纯权重带宽理想模型 `1/0.7891 = 1.267×`），相对真实零转置两阶段基线 **`Unpack-to-HBM + Hand-Pallas GEMM`**（`diff = 0.0e+00`）提速 **`2.84×–3.35×`**；在 `0.15%` 离群对率下 `v4` 领先 `CSR-RMW (v3)` 达 **`2.37×`**（`M=16`）/ **`2.34×`**（`M=32`）。
+4. **双槽寄存器内 `VecHash` 在线无损 KV、融合 FlashDecode、盈亏平衡与无损回退（`Exp 12d` + 四路径复测）**：针对初版 `LanePack-KV/Attention v1` 的标量停顿与 VMEM 读改写瓶颈，**2 槽 `(16, 128)` 寄存器内 `VecHash` + `F12 v2`**（`KV/Attention v2`）将单芯片片上在线无损 KV 压缩速率推升至 **`157.4–192.4 GB/s`**（`EXACT=True`, `78.92%` HBM），在合成 `32k` 上下文上相对同构手写非压缩 FlashDecode 稳定提速 **`1.198×` (`D=128`, 有效带宽 `868.5 GB/s` / 估算物理流 `685.5 GB/s`)** 与 **`1.170×` (`D=512`, `847.2 GB/s`)**（`max|v2 - Hand| = 0.0e+00`，相对 `Dec+XLA` 提速 `5.55×–7.78×`，相对无掩码 16-Q/head `einsum` XLA 为 `1.31×` [`D=128`] / `0.96×` [`D=512`]）。**盈亏平衡分析**表明，在线压缩开销在 **23–39 个解码步**（vs Hand-FD）或 **11–15 步**（vs XLA）即可回本；同时开源库新增 `compress_kv_v2_safe` / `decompress_kv_v2_safe` / `flash_decode_v2_safe`，在极端溢出下自动扩容重压或回退原始 BF16（`fallback_to_raw=False` 时拒绝返回截断结果），确保无损语义不依赖调用方手动判标。
+5. **零尾数省略与条件联合熵（`Exp 10g` + TPU `HZ224` 生产解码器 + 稀疏 Bitmap 对照）**：当权重存在大量精确 `+0.0` 时，条件联合熵 `H(E,S,M) = H(E) + H(S,M|E)` 显著低于仅压指数下界 `(8+H(E))/16`。`LanePack-HZ224` 省略精确零值的 8-bit 符号与尾数，在 Audio 风格（`39.4%` 零）、`50% 2:4` 与 `70%` 剪枝负载上实现 `55.3% / 42.7% / 37.1%` 有效载荷（`SHA-256` 一致）、4 芯片端到端 **PCIe+TPU 解码 `2.13×–2.76×`**（稠密 `1.87×`）与 **4 芯片 ICI `AllGather` `1.75×–2.51×`**（稠密 `1.37×`），并与理论 `1-bit Bitmap + 非零 BF16/F12` 稀疏基线做客观量化对比（第 5.3 节）。
+6. **真实 4 芯片 Gemma 4 E2B GRPO 容量悬崖与单芯片 35 层自回归解码闭环（`Exp 9d–9g, 13b`）**：在完整 4 阶段 GRPO 闭环中（`max|ref_logp_diff| = 0.0`），将迭代耗时从 Native `5.844 s` 压至 `3.037 s`（`1.924×`，含连续分桶 `1.723×` + 压缩净贡献 `1.117×`）；在 `full-core` `B=48/56` 容量悬崖点上，无损压缩使参考模型常驻 HBM（`ref_tr = 0.000 s`），相对最强可行未压缩方案净提速 **`1.20×–1.23×`** 并将常驻吞吐提升 **`+38.8%`**（`12.44 → 17.26 seq/s`）。在单芯片真实 `google/gemma-4-E2B-it` 35 层自回归解码中，实现 `512/512 (100%)` 贪婪生成逐 token 一致（`KL = 1.36×10^-4`），并在长上下文 `P=32k` 相对官方 XLA 提速 **`1.44×`**（`B=16`）、相对强手写非压缩 FlashDecode 提速 **`1.095×–1.133×`**（`B=16/32`，节省 `1.30–1.97 GB` 活跃 HBM；短上下文 `P=4k` 收益接近 `1.008×`）。
 
 ---
 
@@ -30,7 +30,7 @@ BFloat16（1 位符号 `S` + 8 位指数 `E` + 7 位尾数 `M`）是目前 TPU �
 
 然而，在真实 TPU v4 系统上，“压缩率最高”并不等价于“端到端最快”。TPU v4 从片上计算单元到主机内存跨越了五个数量级的带宽梯度：
 
-| 数据路径 / 存储层级 | TPU v4-8 实测有效带宽 | 4 KiB VREG 传输时间预算（`1.05 GHz` TC） | 主导瓶颈特征 | LanePack 最优编码档位 |
+| 数据路径 / 存储层级 | TPU v4-8 实测有效带宽 | 4 KiB VREG 传输时间预算（`1.05 GHz` TC） | 主导瓶颈特征 | LanePack 推荐编码档位 |
 |---|---:|---:|---|---|
 | **TC VMEM → VREG** | `~4,300 GB/s/TC`（1 VREG/cyc） | `1.00 cyc/VREG` | 寄存器文件与 VLIW 发射槽位 | 原生打包 BF16（不压缩） |
 | **Megacore Shared CMEM → VMEM** | `~2,150 GB/s/TC`（`0.50 cyc/KiB`） | `1.50–2.00 cyc/VREG` | 片上共享 SRAM 容量（128 MiB） | **`LanePack-F12 v2`**（`128 → 170.7 MiB`） |
@@ -47,11 +47,11 @@ flowchart TD
     A["原始 BF16 张量（权重 / KV Cache / 稀疏多模态）"] --> B{"目标 TPU 数据路径与带宽预算"}
     B -->|"片内 HBM 1 TB/s / CMEM / 实时 KV (<= 5.3 cyc/VREG)"| C["LanePack-F12 / F12 v2：定长 12-bit 交织 VREG (75.05%)，3.50-4.00 cyc/VREG，零查表"]
     B -->|"跨片 ICI / 主机 PCIe / 多模态稀疏 (50-200 cyc/VREG)"| D["LanePack-HZ24 / HZ224：每 lane 列偏移 + 多级前缀 + 零尾数省略，稠密 68%-71%，稀疏 37%-54%"]
-    C --> E["LanePack-GEMM v3/v4：持久化融合 RMSNorm+MLP (InReg VecHash)，14B-70B 1.18x-1.22x vs XLA / 1.23x-1.25x vs Hand"]
-    C --> F["LanePack-KV & Attention v2：100% 片上在线 KV (192 GB/s, -21.1% HBM)，1.18x-1.20x vs 手写 FlashDecode"]
+    C --> E["LanePack-GEMM v3/v4：持久化融合 RMSNorm+MLP (InReg VecHash)，合成 14B-70B 1.16x-1.18x vs XLA / 1.22x-1.24x vs Hand"]
+    C --> F["LanePack-KV & Attention v2：片上在线 KV (192 GB/s, -21.1% HBM)，1.17x-1.20x vs 手写 FlashDecode"]
     C --> G["VecHash 零 CPU 在线 Reshard：-1.91 GiB/chip，122 ms 持平 Native"]
-    D --> H["4 芯片 PCIe+TPU 解码 & ICI AllGather：稀疏层 1.77x-3.21x PCIe / 1.82x-2.51x ICI，破 DFloat11 下界"]
-    C --> I["GRPO 容量悬崖突破：B=48/56 常驻 HBM，吞吐 +38.8%"]
+    D --> H["4 芯片 PCIe+TPU 解码 & ICI AllGather：稀疏层 2.13x-2.76x PCIe / 1.75x-2.51x ICI"]
+    C --> I["GRPO 容量悬崖缓解：B=48/56 常驻 HBM，吞吐 +38.8%"]
     D --> I
 ```
 
@@ -59,12 +59,12 @@ flowchart TD
 
 | 模块名称 | 定位与适用路径 | 核心指标（真实 TPU v4-8 实测） |
 |---|---|---|
-| **`LanePack-F12`** | 固定 12-bit 交织 VREG 编解码器（HBM / CMEM / 在线通信） | `75.05%` 体积；裸机解码 `4.00`（v1）/ **`3.50`（v2，`2,457.6 GB/s/chip`）** `cyc/VREG`，在线编码 `4.14 cyc/VREG`，`0x70 Z0` `6.02 cyc/VREG` |
+| **`LanePack-F12`** | 固定 12-bit 交织 VREG 编解码器（HBM / CMEM / 在线通信） | `75.05%` 体积；裸机解码 `4.00`（v1）/ **`3.50`（v2，`2,457.6 GB/s/chip`）** `cyc/VREG`，在线编码 `3.75 cyc/VREG`，`0x70 Z0` `6.00 cyc/VREG` |
 | **`LanePack-HZ24`** | 两层零查表列偏移编码（`2b+4b`，高吞吐 ICI / PCIe） | 稠密 `~70%` 体积；裸机解码 `50.0`（v1）/ **`39.0`（v2，`220.6 GB/s/chip`）** `cyc/VREG`；4 芯 ICI `1.397×` |
-| **`LanePack-HZ224`** | 三层零查表列偏移 + 零尾数省略（`2b+2b+4b+Z`，PCIe / ICI / 稀疏） | 稠密 `67.5%–71.4%`，稀疏 `37.1%–54.0%`（0 异常值）；裸机解码 `76.0`（v1）/ **`62.0`（v2，`138.7 GB/s/chip`）** `cyc/VREG`；4 芯 PCIe/ICI `1.77×–3.21×` |
-| **`LanePack-GEMM`** | 持久化融合 `RMSNorm + Gate/Up + GeGLU + Down`（v3 CSR / v4 `InReg VecHash`） | 14B/27B/70B 堆叠 `M=16/32/64`（`0.03%` 离群率，`max\|v4-Hand\|=0.0e+00`）：`1.18×–1.22×` vs XLA、`1.23×–1.25×` vs Hand（`1,011–1,193 GB/s`） |
-| **`LanePack-KV`** | 100% 片上零 CPU 在线无损 BF16 KV 压缩格式（v1 CSR / v2 双槽 `VecHash`） | v1 `28–32 GB/s`（`-24.6%` HBM）；**v2 `158–192 GB/s`（`6.87×` 提速，`-21.1%` HBM，SHA-256 100% 一致）** |
-| **`LanePack-Attention`** | 双 MXU 零转置在线解码 FlashDecode（v1 CSR / v2 寄存器内 `VecHash` + `F12 v2`） | 严格 **`0.00e+00`** 误差；**v2 稳定反超手写原生 FlashDecode `1.196×–1.200×` (`D=128 32k`) / `1.174×–1.178×` (`D=512 32k`)** |
+| **`LanePack-HZ224`** | 三层零查表列偏移 + 零尾数省略（`2b+2b+4b+Z`，PCIe / ICI / 稀疏） | 稠密 `67.5%–71.4%`，稀疏 `37.1%–55.3%`；裸机解码 `76.0`（v1）/ **`62.0`（v2，`138.7 GB/s/chip`）** `cyc/VREG`；4 芯 PCIe/ICI `1.75×–2.76×` |
+| **`LanePack-GEMM`** | 持久化融合 `RMSNorm + Gate/Up + GeGLU + Down`（v3 CSR / v4 `InReg VecHash`） | 单芯片合成 14B/27B/70B 堆叠 `M=16`（`0.03%` 离群率，`max\|v4-Hand\|=0.0e+00`）：`1.16×–1.18×` vs XLA、`1.22×–1.24×` vs Hand（EffBW `1,091–1,154 GB/s`） |
+| **`LanePack-KV`** | 片上零 CPU 在线无损 BF16 KV 压缩格式（v1 CSR / v2 双槽 `VecHash` + `compress_kv_v2_safe`） | v1 `28–32 GB/s`（`-24.6%` HBM）；**v2 `157–192 GB/s`（`-21.1%` HBM，SHA-256 一致，溢出可自动重压或无损回退）** |
+| **`LanePack-Attention`** | 双 MXU 零转置在线解码 FlashDecode（v1 CSR / v2 寄存器内 `VecHash` + `F12 v2`） | `max\|v2-Hand\| = 0.0e+00`；**v2 相对手写原生 FlashDecode `1.198×` (`D=128 32k`) / `1.170×` (`D=512 32k`)，盈亏平衡 23–26 步** |
 
 ---
 
@@ -78,7 +78,7 @@ flowchart TD
 
 对 `[va0]`（50 种助记符）与 `[va1]`（55 种助记符）的逐条比对揭示了三个直接支配无损编解码吞吐上限的硬性约束：
 
-1. **无任何 `.u16` / `.s16` 整数向量算术指令，且无 `vbfi` / `vbitextract` 位域提取指令**：TPU v4 的向量 ALU 是纯粹的 32-bit `8×128` 引擎。若逐元素把 BF16 解包为 FP32 再做位操作，每个 VREG 仅承载 1,024 个元素，吞吐直接腰斩。因此，**将两行 BF16 打包进单个 32-bit 字的 SWAR（SIMD Within A Register）编码是 TPU v4 上逼近线速的唯一路径**（每 VREG 2,048 个 BF16 = 4 KiB）。
+1. **无任何 `.u16` / `.s16` 整数向量算术指令，且无 `vbfi` / `vbitextract` 位域提取指令**：TPU v4 的向量 ALU 是纯粹的 32-bit `8×128` 引擎。若逐元素把 BF16 解包为 FP32 再做位操作，每个 VREG 仅承载 1,024 个元素，吞吐直接腰斩。因此，**将两行 BF16 打包进单个 32-bit 字的 SWAR（SIMD Within A Register）编码是在 TPU v4 上维持高吞吐的关键路径**（每 VREG 2,048 个 BF16 = 4 KiB）。
 2. **`va0` 与 `va1` 槽位严格非对称**：
    - **仅 `va1` 支持**：全部移位指令（`vshll.8x128.s32`、`vshrl.8x128.s32`、`vshra.8x128.s32`、`vrshra.8x128.s32`）以及浮点加减（`vadd.8x128.f32`、`vsub.8x128.f32`）——这意味着 **每周期最多执行 1 条向量移位**；
    - **仅 `va0` 支持**：浮点乘法（`vmul.8x128.f32`）——它恰好可以与 `va1` 上的移位完全并行双发射；
@@ -122,11 +122,11 @@ TPU v4 每颗 TensorCore 仅有 **`32` 个标量寄存器（`s0..s31`）**、**`
 
 $$T_{\text{DMA, F12}} = \frac{3{,}072\text{ B}}{450\text{–}500\text{ GB/s}} \times 1.05\text{ GHz} \approx 6.4\text{–}7.2\text{ cyc/VREG/TC}$$
 
-扣除 MXU `vmatpush`、VMEM 双缓冲与异常值补丁的周期开销后，要使无损解码 **100% 隐藏在 HBM DMA 流水背后**（从而真正突破未压缩 `1 TB/s` 带宽墙），解码内核的纯 VPU 稳态周期必须满足：
+扣除 MXU `vmatpush`、VMEM 双缓冲与异常值补丁的周期开销后，要使无损解码基本隐藏在 HBM DMA 流水背后（从而在有效权重带宽上超越未压缩读取），解码内核的纯 VPU 稳态周期需满足：
 
 $$T_{\text{unpack}} \le 5.3\text{ cyc/VREG/TC}$$
 
-这一屋顶公式是 LanePack 双轨设计的定量基石：任何高于 `5.3 cyc/VREG` 的解码器（包括 `Radix-11` 与一切变长熵编码）在单芯片 `1 TB/s` HBM Decode GEMM 上均无法击败定长 12-bit 编码。
+这一简化带宽屋顶模型构成了 LanePack 双轨设计的定量约束：在已探索的编解码方案中，高于该预算的解码器（如 `Radix-11` 与变长熵编码）在单芯片 HBM Decode GEMM 上难以隐藏其计算开销。
 
 ---
 
@@ -156,14 +156,14 @@ $$T_{\text{unpack}} \le 5.3\text{ cyc/VREG/TC}$$
 
 在 `LanePack-F12 v1` 中，`a0` 将 `w0` 的 `[s0, m0]` 放在低字节 `[7:0]`、`w1` 的 `[s1, m1]` 放在高字节 `[15:8]`，解包 4 个 VREG 共需 **32 条 VALU 指令**（8 次移位 + 12 次 `vand` + 8 次 `vor` + 4 次 `vadd.s32`）。在双发射 VALU（`va0` + `va1`）上刚好达到 **`16.0 周期 / 4 VREG = 4.00 cyc/VREG/TC`（`2,150 GB/s/chip`）**。
 
-#### （2）ISA 驱动突破：`LanePack-F12 v2`（比特对齐 `a0/a1`，32 → 28 VALU 指令）
+#### （2）ISA 感知布局优化：`LanePack-F12 v2`（比特对齐 `a0/a1`，32 → 28 VALU 指令）与 `NF12` 连续布局对比
 结合第 2.1 节的 `va0`/`va1` 槽位分析，在 `v1` 中 `w0` 的符号位 `s0` 被放在 bit 7，解包时必须额外执行 `((a0 << 8) & 0x80008000)` 和 `vor` 才能归位到 BF16 的 bit 15。改用 **比特对齐打包（Bit-Aligned Packing）** 后：
 - 在 `a0` 的每个 16-bit 半字中，直接将 `w0` 的 `(s0, m0)` 放在其最终 BF16 位位置 **`bit 15` 与 `bits 6:0`（掩码 `0x807F807F`）**，将 `w1` 的 `(s1, m1)` 放在严格互补的 8 位 **`bits 14:7`（`s1` 在 bit 14，`m1` 在 `13:7`）**；`a1` 对 `(w2, w3)` 同理。
 - 解包公式变为：
   - `w0 = (a0 & 0x807F807F) | (((bb << 7) & 0x07800780) + bp)` —— **仅 5 条 VALU 指令（较 v1 省去 3 条）**
   - `w1 = ((a0 << 1) & 0x80008000) | ((a0 >> 7) & 0x007F007F) | (((bb << 3) & 0x07800780) + bp)` —— 9 条指令
   - `w2` 同 `w0`（5 条），`w3` 同 `w1`（9 条）。
-- 4 个 VREG 总指令数从 **32 条降至 28 条（`-12.5%`）**，其中 `va1` 独占移位仍为 8 条（`<= 14`），双槽排满 14 条 VLIW 指令束，将裸机解码理论与实测极限同步推进至 **`3.50 cyc/VREG/TC`（`2,458 GB/s/chip`，`+14.3%` 吞吐）**（`Exp 12a` 实测验证见第 5.1 节）。
+- 4 个 VREG 总指令数从 **32 条降至 28 条（`-12.5%`）**，其中 `va1` 独占移位仍为 8 条（`<= 14`），双槽排满 14 条 VLIW 指令束，将裸机解码实测推进至 **`3.50 cyc/VREG/TC`（`2,457.6 GB/s/chip`，较 v1 提速 `+14.3%`）**。与之对比，若将面向 GPU 的定长 12-bit 连续 96-bit 布局（如 `NyoomFloat12`/`NF12` 风格，连续 8 个 12-bit 元素跨越 3 个 32-bit 字边界）在 TPU v4 上做最优手调，即便不计分支异常值查表仍需 **39 条 VALU、12 次 `va1` 移位、7 个常量 VREG（20 指令束 = `5.00 cyc/VREG/TC`）**，`LanePack-F12 v2` 在纯解包吞吐上高 **`1.43×`** 且节省 2 个 VREG（实测对比见第 5.1 节）。
 
 #### （3）`12-op 0x70 Z0` 无分支零值还原与 `VecHash` 3 槽片上在线编码
 - **无分支 `0x70 Z0`（`Exp 05`）**：针对含大量 `+0.0` 的音频/视觉权重，将 4-bit 编码 `0` 保留给精确 `+0.0`（其余 `1..15` 映射 `base..base+14`）。利用 `0x70 = 112 = (8 - 1) × 16` 的位算术恒等式，只需 4 条额外指令即可无掩码、无分支将编码 `0` 的全部 16 位清零，实测 `6.02 cyc/VREG/TC`（`1,430 GB/s/chip`），在真实 Audio FFN 上实现 **0 异常值**。
@@ -171,7 +171,7 @@ $$T_{\text{unpack}} \le 5.3\text{ cyc/VREG/TC}$$
 
 ### 3.3 `LanePack-HZ224` 与 `LanePack-HZ24`：零查表列偏移分层编码与零尾数省略
 
-为在主机 PCIe、跨片 ICI 与稀疏权重存储上突破 75% 压缩上限，同时避免哈夫曼树与受限的 8 cyc/op `vperm` 查表，`LanePack-HZ224` 与 `LanePack-HZ24` 将三大机制统一进纯 SIMD 位运算框架：
+为在主机 PCIe、跨片 ICI 与稀疏权重存储上进一步压低至 75% 以下，同时避免哈夫曼树与受限的 8 cyc/op `vperm` 查表，`LanePack-HZ224` 与 `LanePack-HZ24` 将三大机制统一进纯 SIMD 位运算框架：
 
 1. **每 lane 列偏移条件熵（`Col-Shift`, 1 字节/lane，`uint8`）**：
    - 传统方法为整个矩阵或大块选取单一全局基准指数，忽略了不同输出通道权重尺度的系统性差异。我们在每条 lane `l ∈ [0, 127]` 独立记录 1 字节最优 3-热点起始指数 `e0[l]`，使其覆盖频率最高的连续 3 个指数 `[e0[l], e0[l]+1, e0[l]+2]`。
@@ -179,13 +179,11 @@ $$T_{\text{unpack}} \le 5.3\text{ cyc/VREG/TC}$$
 2. **多级零查表前缀（`HZ24` vs `HZ224`）**：
    - **`LanePack-HZ24`（两层 `2b + 4b`）**：固定 `L0`（2-bit：`1,2,3` 编码热点指数，`00` 逃逸）+ 单条变长 `L1` 流（4-bit 相对指数窗口 `b16..b16+15`）+ 极稀疏 CSR。仅 1 条变长流，解码吞吐最高。
    - **`LanePack-HZ224`（三层 `2b + 2b + 4b`）**：在 `L0` 之后增设 2-bit 变长 `L1` 流（编码次热 3 指数 `{e0-2, e0-1, e0+3}`，`00` 逃逸至 4-bit `L2` 流）。稠密 LLM 权重在 128-lane 物理对齐后达 **`67.5%–71.4%`**，全程零查表、零哈夫曼树。
-3. **零尾数省略（Zero-Mantissa Omission，突破 `DFloat11` 仅压指数香农下界）**：
-   - 对含 `+0.0` 比例 `p_0 >= 5%` 的多模态与剪枝张量，所有仅压指数的编码（含 `DFloat11`）都必须为每个 `+0.0` 保留 8 bit 符号与尾数，其绝对理论下界受限于：
-     $$R_{\text{exp-only}} \ge \frac{8 + H(E)}{16}$$
-     例如在 50% 剪枝权重（`H(E) ≈ 1.96 b`）上，`DFloat11` 的零开销绝对物理下界仍高达 `61.6%–62.3%`（`1.61×–1.62×`）。
+3. **零尾数省略（Zero-Mantissa Omission，利用条件联合熵 $H(E,S,M)=H(E)+H(S,M\mid E)$）**：
+   - 在稠密训练权重上，符号与尾数近似服从均匀 8-bit 分布，仅压指数方法的下界为 $R_{\text{exp-only}} = (8 + H(E))/16$。然而当张量包含大量精确 `+0.0`（比例 $p_0 \ge 5\%$）时，条件熵 $H(S,M\mid E=0)=0$，因此完整 BF16 的联合熵下界降至 $R_{\text{joint}} \approx (H(E) + 8(1-p_0))/16$，远低于仅压指数下界（这并非打破香农定理，而是利用了精确零值的条件统计相关性）。
    - `LanePack-HZ224` 在 `ZeroZ` 模式下将 `L0` 的 `01` 码字专用于精确 `+0.0`，并将该元素的 **8-bit 符号+尾数一并从 `SM` 压缩流中剔除**（解码器遇 `01` 直接写 `0x0000`，其余非零元素的 `SM` 按通道紧凑打包）。其期望码长降至：
      $$R_{\text{HZ224-Z}} \approx \frac{2 \cdot p_0 + (1 - p_0) \cdot (8 + \bar{L}_{\text{nz}})}{16}$$
-     在 `p_0 = 0.50` 时 4 芯片对齐实测 **`42.7%–46.2%`**，在 `p_0 = 0.70` 时实测 **`37.1%–44.8%`**，从信息论层面直接击穿一切仅压指数方法的下界。
+     在 `p_0 = 0.50` 时 4 芯片对齐实测 **`42.7%–46.2%`**（与理想零元数据 `1-bit Bitmap + 非零 F12` 的 `43.75%` 持平，优于 `1-bit Bitmap + 非零 BF16` 的 `56.25%`），在 `p_0 = 0.70` 时实测 **`37.1%–44.8%`**（与稀疏 Bitmap 基线的完整对比见第 5.3 节）。
 
 ### 3.4 `LanePack-HZ224 v2` 硬件协同优化：16 行统一 `w1_32` 与零停顿 IAR 流水
 
@@ -241,34 +239,35 @@ $$T_{\text{unpack}} \le 5.3\text{ cyc/VREG/TC}$$
 | [`src/lanepack/f12.py`](../src/lanepack/f12.py) | `encode_f12_cpu`, `decode_f12_cpu`, `encode_f12_k_grouped`, `encode_f12_v4_vechash`, `build_vechash_online_encoder` | 默认 28-op 比特对齐 `F12 v2`（兼顾 v1 / `0x70 Z0`）、K-grouped 图着色 CSR、1-Slot `VecHash` 编码、`VecHash` 片上在线编码器（全 65,536 BF16 位模式穷举 PASS） |
 | [`src/lanepack/hz.py`](../src/lanepack/hz.py) | `encode_hz_cpu`, `decode_hz_cpu`, `encode_hz224_tpu_shard`, `build_hz224_decoder_tpu`, `build_hz_online_encoder_tpu`, `verify_hz_online_roundtrip` | `HZ24`/`HZ224` Dense 与 Zero-Mantissa Omission 编解码（`uint8` `1 B/lane` `e0`）、Megacore 2-TC **TPU Pallas 稠密 & ZMO 解码器**（`67–98 GB/s/chip`）与全 `[0..255]` 溢出安全 1,024 流在线编码器（SHA-256 PASS） |
 | [`src/lanepack/gemm.py`](../src/lanepack/gemm.py) | `encode_fused_mlp_layer`, `stack_f12_weights`, `build_fused_mlp_kernel` | 持久化单核融合 `RMSNorm + Gate/Up + GeGLU + Down`（支持 `v3` CSR 与 `v4` `InReg VecHash` + 自动零溢出 `VMEM-Acc`，`max\|v4-Hand\| = 0.0e+00` PASS） |
-| [`src/lanepack/kv.py`](../src/lanepack/kv.py) | `pack_kv_base_exps`, `build_online_kv_compressor/decompressor`, `build_vechash_kv_v2_compressor/decompressor`, `build_lanepack_flash_decode[_v2][_d512]` | v1/v2 片上在线无损 KV（v2 达 `190–192 GB/s`）+ 双 MXU `D=128/512` 融合 FlashDecode（动态 HBM `bp_kv` 0 重编译、SMEM 溢出安全截断 + 显式溢出标志位、`return_lse=True`） |
+| [`src/lanepack/kv.py`](../src/lanepack/kv.py) | `pack_kv_base_exps`, `build_online_kv_compressor/decompressor`, `build_vechash_kv_v2_compressor/decompressor`, `build_lanepack_flash_decode[_v2][_d512]`, `SafeCompressedKVv2`, `compress_kv_v2_safe`, `decompress_kv_v2_safe`, `flash_decode_v2_safe` | v1/v2 片上在线无损 KV（v2 达 `157–192 GB/s`）+ 双 MXU `D=128/512` 融合 FlashDecode（动态 HBM `bp_kv` 0 重编译、SMEM 溢出安全截断 + 确定性扩容重压与原始 BF16 无损回退、`return_lse=True`） |
 
 ---
 
 ## 第 5 章 真实 TPU v4-8 全量硅片评测、生产加固与诚实归因（`Exp 1` – `Exp 13b`）
 
-所有实验均在真实 4 芯片 TPU v4-8 上执行，除另有说明外均以端到端挂钟中位数计时，并通过 `SHA-256` / `np.array_equal` / `max|diff| = 0.0` 验证严格无损一致性。
+所有实验均在 TPU v4-8 主机上执行，并严格标注实际参与计算的硬件范围（单 TensorCore / 单芯片 2-TC Megacore / 4 芯片）与负载来源（合成维度 vs 真实权重）。开源复现基准默认记录 P50/P95 延迟及 `jax`/`jaxlib`/`libtpu` 版本，并按 Codec 比特级、Kernel 比特级与模型级三层口径分别验证正确性。
 
-### 5.1 底层微架构、裸汇编编解码吞吐与静态发射模型校验（`Exp 2, 5, 7A, 8, 10d-B, 10e, 12a`）
+### 5.1 底层微架构、裸汇编编解码吞吐与静态发射模型校验（`Exp 2, 5, 7A, 8, 10d-B, 10e, 12a`，单 TensorCore）
 
-表 5.1 汇总了全部裸机 VPU 编解码内核在真实 TPU v4 硅片上通过 `KernelClock` LCC 测得的稳态周期，并与静态发射模型逐一对照（复现脚本：[`benchmarks/microarch/bench_tpu_v4_baremetal_codecs.py`](../benchmarks/microarch/bench_tpu_v4_baremetal_codecs.py)，详细说明见 [`benchmarks/microarch/README.md`](../benchmarks/microarch/README.md)）：
+表 5.1 汇总了全部 8 套手写裸机 VPU 编解码内核（含针对 GPU `NyoomFloat12` 连续 96-bit 布局的 TPU v4 消融）在真实单 TensorCore 上通过 `KernelClock` LCC 测得的稳态周期，并与静态发射模型逐一对照（复现脚本：[`benchmarks/microarch/bench_tpu_v4_baremetal_codecs.py`](../benchmarks/microarch/bench_tpu_v4_baremetal_codecs.py)，详细说明见 [`benchmarks/microarch/README.md`](../benchmarks/microarch/README.md)）：
 
-| 裸机编解码内核（全部 `EXACT=True` 比特校验通过） | 编码体积 | `KernelClock` LCC 实测 | 静态模型预测 | 误差 (`Delta`) | 单芯片有效吞吐（2 TC） | 相对前期版本提升 / 屋顶定位 |
-|---|---:|---:|---:|---:|---:|---|
-| **`LanePack-F12 v2`（28-op 比特对齐 + `vld/vst` 乒乓，`Exp 12a`）** | `75.05%` | **`3.50 cyc/VREG`** | **`3.50 cyc`** | **`+0.00`** | **`2,457.6 GB/s`** | **较 v1 提速 `+14.3%`，远低于 `5.3 cyc` HBM 屋顶** |
-| `LanePack-F12 v1`（32-op + `vld/vst` 乒乓，`Exp 02, 12a`） | `75.05%` | `4.00 cyc/VREG` | `4.00 cyc` | `+0.00` | `2,150.4 GB/s` | 100% 满足 `<= 5.3 cyc` 屋顶 |
-| `LanePack-F12` 片上在线编码（`Exp 7A`） | `75.05%` | `4.14 cyc/VREG` | — | — | `2,077.7 GB/s` | 在线压缩同样远超 HBM 带宽 |
-| `LanePack-F12 Z0`（12-op `0x70` 无分支零值，`Exp 05`） | `75.00%` | `6.02 cyc/VREG` | — | — | `1,430.0 GB/s` | Audio FFN 0 异常值 |
-| `Radix-11 v2`（`vcvt T=0xffffffff` + 比特对齐 SM，`Exp 12a`） | `71.9%` 基础 | **`9.00 cyc/VREG`** | **`9.00 cyc`** | **`+0.00`** | `955.7 GB/s` | 较 `Exp 10e` (`11.25`) 降 `20%`，仍超 `5.3 cyc` 屋顶 `1.70×` |
-| **`LanePack-HZ24 v2`（零停顿 IAR + 16 行统一 L0，`Exp 12a`）** | `~70.0%` | **`39.00 cyc/VREG`** | **`39.00 cyc`** | **`+0.00`** | **`220.6 GB/s`** | **较 `Exp 10d-B` (`50.0`) 提速 `+28.2%`**，远超 PCIe/ICI |
-| **`LanePack-HZ224 v2`（16 行统一 L1 单次补水 + 零停顿，`Exp 12a`）** | `67.5%–69.5%` | **`62.00 cyc/VREG`** | **`62.00 cyc`** | **`+0.00`** | **`138.7 GB/s`** | **较 `Exp 10d-B` (`76.0`) 提速 `+22.6%`**，覆盖 ICI/PCIe |
+| 裸机编解码内核（全部 `EXACT=True` 比特校验通过） | VALU（移位）/ 常量 VREG | `KernelClock` LCC 实测 | 静态模型预测 | 误差 (`Delta`) | 等效双 TC 吞吐 | 相对对比 / 预算定位 |
+|---|---|---:|---:|---:|---:|---|
+| 连续 96-bit `NF12` 风格（39-op + 乒乓，不含异常值回查） | `39 (12)` / `7` | `5.00 cyc/VREG` | `5.00 cyc` | `+0.00` | `1,720.3 GB/s` | 逼近 `5.3 cyc` HBM 预算，无融合余量 |
+| `LanePack-F12 v1`（纵向 32-op + `vld/vst` 乒乓） | `32 (8)` / `4` | `4.00 cyc/VREG` | `4.00 cyc` | `+0.00` | `2,150.4 GB/s` | 较连续 `NF12` 风格快 `1.25×` |
+| **`LanePack-F12 v2`（纵向 28-op 比特对齐 + 乒乓）** | **`28 (8)` / `5`** | **`3.50 cyc/VREG`** | **`3.50 cyc`** | **`+0.00`** | **`2,457.6 GB/s`** | **较连续 `NF12` 快 `1.43×`，较 v1 快 `1.14×`** |
+| **`LanePack-F12 v2` 在线编码（29-op 比特对齐 + 乒乓）** | `29 (8)` / `8` | **`3.75 cyc/VREG`** | **`3.75 cyc`** | **`+0.00`** | **`2,293.8 GB/s`** | 较 `Exp 7A` v1 (`4.14`) 提速 `+10.4%` |
+| **`LanePack-F12 Z0`（12-op `0x70` 无分支零值，24 束）** | `48 (12)` / `4` | **`6.00 cyc/VREG`** | **`6.00 cyc`** | **`+0.00`** | **`1,433.6 GB/s`** | Audio FFN 0 异常值（Pallas 实测 `6.02 cyc`） |
+| `Radix-11 v2`（`vcvt T=0xffffffff` + 比特对齐 SM） | `71 (24)` / `8` | **`9.00 cyc/VREG`** | **`9.00 cyc`** | **`+0.00`** | `955.7 GB/s` | 超出 `5.3 cyc` HBM 预算 `1.70×` |
+| **`LanePack-HZ24 v2`（零停顿 IAR + 16 行统一 L0）** | `70/VREG` | **`39.00 cyc/VREG`** | **`39.00 cyc`** | **`+0.00`** | **`220.6 GB/s`** | 较 `Exp 10d-B` (`50.0`) 提速 `+28.2%` |
+| **`LanePack-HZ224 v2`（16 行统一 L1 单次补水 + 零停顿）** | `119/VREG` | **`62.00 cyc/VREG`** | **`62.00 cyc`** | **`+0.00`** | **`138.7 GB/s`** | 较 `Exp 10d-B` (`76.0`) 提速 `+22.6%` |
 
 **128 MiB Shared `CMEM` 流式实测（`Exp 12a Part 4`）**：
 - `CMEM → VMEM DMA`：`128 KiB` Raw 耗时 `377` cyc vs `96 KiB` F12 耗时 `361` cyc；`256 KiB` Raw 耗时 `441` cyc vs `192 KiB` F12 耗时 `409` cyc，斜率严格 **`0.500 cyc/KiB`（`2,150 GB/s/TC = 4,301 GB/s/chip`）**。
 - **异步重叠流式解包（`256 KiB` 等价 BF16 = 64 VREG）**：纯 `CMEM → VMEM` DMA（192 KiB）耗时 `409` cyc，纯 `LanePack-F12 v2` VPU 解包耗时 `237` cyc，串行共需 `633` cyc；**异步重叠执行仅需 `411` cyc**（节省 `222` 周期，`99.1%` 解包延迟完全隐藏），使 128 MiB CMEM 等效无损容纳 **`170.7 MiB`** BF16 权重。
 - 对比直接加载指令 `cld.8x128 crf, [cmem]`（`D=4` 流水 48 次加载耗时 `557` cyc，`11.33 cyc/load`），`CMEM → VMEM DMA` 分级传输即便在 `192 KiB` 小块上也快 **`1.36×`**，在 `>= 1 MiB` 突发上优势逼近 `5.6×`。
 
-### 5.2 突破 `1 TB/s` HBM 墙、14B/27B/70B 扩展与 `tpuasm` 寄存器溢出取证（`Exp 4, 6, 11a, 11c, 12b, 12c, 13a`）
+### 5.2 有效权重带宽扩展、合成 14B/27B/70B 维度消融与 `tpuasm` 寄存器溢出取证（`Exp 4, 6, 11a, 11c, 12b, 12c, 13a`，单芯片 2-TC Megacore）
 
 #### （1）真实 Gemma 4 E2B 大矩阵与全 35 层融合 MLP（`Exp 4, 6, 11a`）
 
@@ -304,16 +303,17 @@ $$T_{\text{unpack}} \le 5.3\text{ cyc/VREG/TC}$$
 | **27B（8L `6.04→4.53 GB`）** | **`1.249×`** (`1,212 GB/s`) | `1.067×` → **`1.135×` (`1,102 GB/s`)** | `0.955×` → **`1.009×` (`975 GB/s`)** / `0.985×` | `M=32: +9.3%` / **`M=64: +12.7%`** |
 | **70B（4L `5.64→4.23 GB`）** | **`1.230×`** (`1,201 GB/s`) | `1.068×` → **`1.135×` (`1,108 GB/s`)** | `0.957×` → **`1.011×` / `1.014×` (`990 GB/s`)** | `M=32: +9.7%` / **`M=64: +13.7%`** |
 
-**③ `Exp 13a`：100% 逐比特输出一致取证与寄存器内 `InReg-VecHash` (`LanePack-GEMM v4`) 离群率交叉**（复现脚本：[`benchmarks/bench_gemm_4path.py --sweep-outliers`](../benchmarks/bench_gemm_4path.py)）：
-对标同等 2-TC 分块与 FP32 GeGLU 的手写非压缩 BF16 Pallas 持久化 MLP，证明 `v3` 与 `v4` 均满足 **`bit_errs = 0` 且输出 `max|diff| = 0.0e+00` 严格逐比特一致**（证明 `Exp 12c` 相对 XLA 的 `relL2 ≈ 6×10^-3` 纯属 BF16 1-ULP 累加/GeGLU 舍入差异，而非权重截断）。更重要的是，实测揭示了真实权重离群率下 `CSR-RMW (v3)` 与 `InReg-VecHash (v4)` 的显著相变：
+**③ `Exp 13a` 与开源四路径复测：合成 14B/27B/70B 维度、零转置 `Unpack+GEMM`、布局消融与离群率交叉**（复现脚本：[`benchmarks/bench_gemm_4path.py`](../benchmarks/bench_gemm_4path.py)，单芯片 2-TC Megacore，`jax=0.11.1, libtpu=0.0.46`）：
+对标同等 2-TC 分块与 FP32 GeGLU 的手写非压缩 BF16 Pallas 持久化 MLP，并在直接参与计时的完整多层堆叠函数上校验正确性：`v3`、`v4` 与零转置两阶段基线 **`Unpack-to-HBM + Hand-Pallas GEMM`** 均满足 **`max|diff vs Hand-Pallas| = 0.0e+00`**（相对 XLA Native 的 `relL2 ≈ 3.3×10^-3–7.5×10^-3` 源于不同累加顺序下的 BF16 舍入）。以下汇总最新复测的 P50 耗时、Effective Weight Bandwidth（估算物理压缩权重读流 = `EffBW × 0.7891`）及 `--ablate-layout` / `--sweep-outliers` 消融（完整 P50/P95 见 [`benchmarks/README.md`](../benchmarks/README.md)）：
 
-| 规模与离群对率（全部 `max\|v4-Hand\| = 0.0e+00`） | `VecHash` 寄存器内命中 | `M=16` `v3` / **`v4`** | `M=32` `v3` → **`v4`** | `M=64` `v3` → **`v4`** | 核心发现 |
+| 合成维度与离群对率（单芯片 2-TC，全部 `max\|v4-Hand\| = 0.0e+00`） | `VecHash` 命中 | `M=16` `v4`（vs XLA / vs Hand / vs Unpack+GEMM） | `M=32` `v3 → v4`（`v4/v3`） | `M=64` `v3 → v4`（`v4/v3`） | Eff. BW（估算物理读）@ `M=16` |
 |---|---:|---|---|---|---|
-| **14B `0.03%`**（真实 Gemma 4 权重区间） | `99.47%` | `1.247×` / **`1.220×`**（`1.234×` vs Hand） | `1.040×` → **`1.188×`**（`1.210×` vs Hand） | `1.025×` → **`1.162×`**（`1.091×` vs Hand） | `v4` 较 `v3` 在 `M=32/64` 再快 **`+14.1% / +13.3%`** |
-| **27B `0.03%`**（8L `6.04 → 4.77 GB`） | `99.38%` | `1.202×` / **`1.182×`** (`1,186 GB/s`) | `1.001×` → **`1.146×`** (`1,150 GB/s`) | `0.909×` → **`1.031×`** (`1,029 GB/s`) | 扭转 `v3` 在 `0.03%` 下的 `M=64` 退化，**`+14.4% / +13.5%`** |
-| **70B `0.03%`**（4L `5.64 → 4.45 GB`） | `99.39%` | `1.202×` / **`1.183×`** (`1,193 GB/s`) | `1.004×` → **`1.151×`** (`1,160 GB/s`) | `0.909×` → **`1.035×`** (`1,041 GB/s`) | 扭转 `v3` `M=64` 退化，**`+14.6% / +13.8%`** |
-| **14B `0.15%`**（5× 离群率） | `96.03%` | `0.498×` → **`1.220×`**（`1.234×` vs Hand） | `0.460×` → **`1.106×`**（`1.128×` vs Hand） | — | **`v4/v3 = 2.450×` (`M=16`) / `2.406×` (`M=32`)** |
-| **14B `0.50%` / `1.00%`**（重尾极端边界） | `86.48%` / `74.93%` | `v3`: **SMEM OOM** / `v4`: `0.791×` / `0.077×` | `v3`: **SMEM OOM** / `v4`: `0.692×` / `0.076×` | — | `v3` 超出 1.00 MiB SMEM 无法编译；`v4` 仍可无损执行并标定 1-Slot 拐点 |
+| **合成 14B 维度 `0.03%`**（8L `3.22 → 2.54 GB`） | `99.47%` | **`2.953 ms`**（`1.157×` / `1.219×` / `3.21×`） | `3.419 → 3.018 ms`（**`1.133×`**） | `3.770 → 3.351 ms`（**`1.125×`**） | `1,090.7 GB/s`（`~861 GB/s`） |
+| **合成 27B 维度 `0.03%`**（8L `6.04 → 4.77 GB`） | `99.39%` | **`5.260 ms`**（`1.176×` / `1.230×` / `3.33×`） | `6.175 → 5.414 ms`（**`1.141×`**） | `6.831 → 6.036 ms`（**`1.132×`**） | `1,148.2 GB/s`（`~906 GB/s`） |
+| **合成 70B 维度 `0.03%`**（4L `5.64 → 4.45 GB`） | `99.42%` | **`4.884 ms`**（`1.177×` / `1.242×` / `3.35×`） | `5.736 → 5.022 ms`（**`1.142×`**） | `6.332 → 5.584 ms`（**`1.134×`**） | `1,154.1 GB/s`（`~911 GB/s`） |
+| **合成 14B 布局消融（`--ablate-layout`）** | `99.47%` | `v1(32op+CSR) 3.006` → `v3(28op+CSR) 2.888`（`-3.9%`） | `3.595 → 3.422 → 3.020 ms`（布局 `-4.8%`，VecHash `-11.7%`） | `3.937 → 3.775 → 3.349 ms`（布局 `-4.1%`，VecHash `-11.3%`） | 隔离 28-op 布局与 VecHash 各自贡献 |
+| **合成 14B `0.15%`**（5× 离群率） | `96.04%` | `v3 6.982` → **`v4 2.950 ms`**（**`v4/v3 = 2.367×`**） | `7.526 → 3.214 ms`（**`v4/v3 = 2.342×`**） | — | `1,092.1 GB/s`（`~862 GB/s`） |
+| **合成 14B `0.50%` / `1.00%`**（重尾极端边界） | `86.49%` / `74.93%` | `v3`: **SMEM OOM** / `v4`: `4.438` / `42.139 ms` | `v3`: **SMEM OOM** / `v4`: `5.048` / `42.709 ms` | — | 标定 1-Slot VecHash 重尾拐点 |
 
 ### 5.3 `<75%` 零查表分层算法：跨模态泛化与 4 芯片 PCIe / ICI 实测（`Exp 10a–10g`）
 
@@ -331,14 +331,14 @@ $$T_{\text{unpack}} \le 5.3\text{ cyc/VREG/TC}$$
 
 #### （2）真实 4 芯片 TPU v4-8 端到端 PCIe+解码与 1 GiB ICI `AllGather`（`Exp 7B, 10d, 10g`）
 
-| 真实 4 芯片工作负载（全量 SHA-256 PASS） | `+0.0` 比例 | `DFloat11` 零开销香农极限 | `HZ224` 有效 / HBM 体积 | 4 芯 PCIe+解码 `F12-Z0` / `HZ224` | 4 芯 1 GiB ICI `AG` `F12-Z0` / `HZ224` | 纯 Pallas 片上解压 |
+| 真实 4 芯片工作负载（全量 SHA-256 PASS） | `+0.0` 比例 | 仅压指数下界 `(8+H(E))/16` | `HZ224` 有效 / HBM 体积 | 4 芯 PCIe+解码 `F12-Z0` / `HZ224` | 4 芯 1 GiB ICI `AG` `F12-Z0` / `HZ224` | 纯 Pallas 片上解压 |
 |---|---:|---:|---:|---:|---:|---:|
 | 稠密 `LM_Head`（805 MB） | `0.0%` | `1.512×` (`66.13%`) | `71.06%` / `71.64%` | `1.523×` / **`1.876×`** | `1.317×` / **`1.389×`** | `120.3 GB/s/chip` |
 | **Audio Conformer FFN**（1.07 GB，0 异常） | `39.4%` | `1.648×` (`60.68%`) | **`53.97%` / `55.62%`** | `1.357×` / **`1.767×`** | `1.321×` / **`1.818×`** | `53.7 GB/s/chip` |
 | **50% `2:4` 剪枝 MLP**（1.07 GB，0 异常，`sm_span=0`） | `50.0%` | `1.606×` (`62.26%`) | **`46.15%` / `48.00%`** | `1.234×` / **`2.339×`** | `1.322×` / **`2.112×`** | **`100.8 GB/s/chip`** |
 | **70% 非结构化剪枝 MLP**（1.07 GB，0 异常） | `69.9%` | `1.743×` (`57.37%`) | **`44.81%` / `48.31%`** | `1.346×` / **`2.083×`** | `1.321×` / **`2.169×`** | `50.8 GB/s/chip` |
 
-三组真实稀疏负载的实测端到端挂钟加速（`1.77×–2.34×` PCIe+解码、`1.82×–2.17×` ICI，以及开源仓库 [`benchmarks/bench_hz_pcie_and_ici.py`](../benchmarks/bench_hz_pcie_and_ici.py) 在 536.9 MB 上复现的 `2.53×–3.21×` PCIe+解码 / `2.21×–2.51×` ICI）**全部超越了 `DFloat11` 仅压缩指数的零开销理论极限**。特别地，沿归约维 `K` 的 `2:4` 结构化剪枝在 1,024 条并行流上天然具备完全一致的非零元素个数（`sm_span = 0`），使纯 Mosaic Pallas 解码无需手写汇编即可跑出 **`87–101 GB/s/chip`**。
+**与稀疏 Bitmap 基线的客观对照（[`benchmarks/bench_hz_pcie_and_ici.py`](../benchmarks/bench_hz_pcie_and_ici.py)，536.9 MB / 4 芯片）**：零尾数省略利用的是条件联合熵 $H(E,S,M)=H(E)+H(S,M\mid E)$ 在零值占优时的下降，而非突破信息论极限。在开源基准中我们同时对比了无元数据理论基线 `Ideal_Bitmap+BF16 = (1+16(1-p0))/16` 与 `Ideal_Bitmap+F12 = (1+12(1-p0))/16`：在 `0%–50%` 稀疏度下，`HZ224`（`71.4% / 55.3% / 42.7%`）显著优于 `Ideal_Bitmap+BF16`（`106.3% / 66.9% / 56.3%`），并在 `50% 2:4` 结构化剪枝下略优于 `Ideal_Bitmap+F12`（`42.66%` vs `43.75%`，且因 `sm_span=0` 实现 `85.7–100.8 GB/s/chip` 纯 Pallas 解码）；而在 `70%` 非结构化剪枝下，理想 `Bitmap+F12`（`28.75%`）在纯压缩率上低于 `HZ224`（`37.13%`），此时 `HZ224` 的实用价值主要体现在无需维护额外稀疏索引格式即可用统一零查表 SIMD 解码器覆盖稠密与稀疏张量（4 芯 PCIe+解码 `2.13×–2.76×`，4 芯 ICI `1.75×–2.51×`）。
 
 ### 5.4 长上下文（`8k–32k`）在线无损 KV 与融合 FlashDecode：从 `Exp 11b` (v1) 到 `Exp 12d` (v2 全面反超)
 
@@ -353,9 +353,9 @@ $$T_{\text{unpack}} \le 5.3\text{ cyc/VREG/TC}$$
 | **`D=128` `P=32,768`** | **`1,073.7 → 847.4 MB` (`-21.1%`)** | `27.9 →` **`191.9 GB/s` (`6.87×`)** | `1.479 ms` (`726 GB/s`) | `2.135 ms` (`0.693×`) | **`1.232 ms`（`1.200×` vs Hand / `1.733×` vs v1）** |
 | **Gemma 4 `D=512` `P=32,768`** | **`1,073.7 → 847.4 MB` (`-21.1%`)** | `28.0 →` **`191.6 GB/s` (`6.84×`)** | `1.479 ms` (`726 GB/s`) | `2.111 ms` (`0.700×`) | **`1.260 ms`（`1.174×` vs Hand / `1.676×` vs v1）** |
 
-**对比 XLA 的口径区分**：在带掩码/分页缓存的自回归解码场景下，`LanePack-Attention v2` 相对 XLA 可达约 **`4.0×`**（完整 35 层端到端解码见第 5.6 节，达 `1.44×`）；而在无掩码连续 16-Q/head `einsum` 的四路径隔离微基准（[`bench_kv_attention_4path.py`](../benchmarks/bench_kv_attention_4path.py)）下，`D=128, P=32k` 仍领先 XLA **`1.31×`**（`1.622 → 1.242 ms`），`D=512, P=32k` 对无掩码 `einsum` XLA 为 `0.97×`（`1.224` vs `1.265 ms`），同时对同构手写非压缩 FlashDecode 稳定领先 **`1.196×` (`D=128`) / `1.178×` (`D=512`)**、对解压回 HBM + XLA 领先 **`5.51×` / `7.80×`**。
+**对比 XLA 口径区分与在线压缩盈亏平衡分析（[`bench_kv_attention_4path.py`](../benchmarks/bench_kv_attention_4path.py)，单芯片 2-TC，合成 KV）**：在无掩码连续 16-Q/head `einsum` 四路径隔离基准中，`D=128, P=32k` 相对 XLA 提速 **`1.31×`**（`1.621 → 1.236 ms`）、相对手写非压缩 FlashDecode 提速 **`1.198×`**（`1.481 → 1.236 ms`，EffBW `868.5 GB/s` / 估算物理流 `685.5 GB/s`）、相对 `Dec+XLA` 提速 **`5.55×`**；`D=512, P=32k` 相对手写 FlashDecode 提速 **`1.170×`**（`1.483 → 1.267 ms`）、相对 `Dec+XLA` 提速 **`7.78×`**，对照无掩码 `einsum` XLA 为 `0.96×`。按盈亏平衡公式 $N_{\text{be}} = \lceil T_{\text{encode}} / (T_{\text{baseline}} - T_{\text{lanepack}}) \rceil$ 计算，单次在线 KV 压缩耗时（`1.71–5.58 ms`）在 **`23–39` 个解码步**（vs Hand-FD）或 **`11–15` 步**（vs XLA，`D=128 8k/32k`）后即可回本；短生成且 HBM 充裕的请求无需强制在线压缩。
 
-### 5.5 真实 4 芯片 Gemma 4 E2B GRPO 闭环、诚实归因与容量悬崖铁证（`Exp 9d–9g`）
+### 5.5 真实 4 芯片 Gemma 4 E2B GRPO 闭环、诚实归因与容量悬崖实测（`Exp 9d–9g`）
 
 所有实验遵循标准 4 阶段 GRPO 协议（`P=512, N=256, top_k=0, beta=0.04`, GSM8K seed 0），全量配置均通过 `max|ref_logp_diff| = 0.000000e+00` 校验：
 
@@ -364,8 +364,8 @@ $$T_{\text{unpack}} \le 5.3\text{ cyc/VREG/TC}$$
 | `full-text` `B=32` `remat=False` (`Exp 9d`) | `5.844 s` | `3.392 s` (`1.723×`) | **`3.037 s`** (`1.924×`) | OOM | OOM | OOM | 分桶贡献 `1.723×`，压缩净贡献 **`1.117×`**（ref 阶段 `2.086×`） |
 | `full-text` `B=32` `remat=True` + 2-Stage `reshard` (`Exp 9g`) | `6.792 s` | `3.645 s` (`1.863×`) | — | **`2.983 s`** (`tr=0`) | **`2.961 s`** (`tr=0`) | `2.978 s` | 2-Stage `reshard` 降峰 `3.33 GiB`，打通常驻闭环（`2.294×` vs Native） |
 | `full-core` `B=32` `remat=False` (`Exp 9f`) | `5.102 s` | `3.163 s` (`1.613×`) | `2.942 s` | **`2.608 s`** (`tr=0`) | **`2.584 s`** (`tr=0`) | `2.573 s` | 全部可常驻，`B=32` 吞吐 `12.44 seq/s` |
-| **`full-core` `B=48` (`12/chip`)** (`Exp 9g`) | `8.237 s` | `3.704 s` | — | **`3.033 s`** (`tr=0`) | **`3.009 s`** (`tr=0`) | **OOM** (`20.99G/20.78G`) | **容量悬崖铁证**：相对最强可行未压缩净提速 **`1.231×`**（`2.737×` vs Native） |
-| **`full-core` `B=56` (`14/chip`)** (`Exp 9g`) | `7.762 s` | `3.899 s` | — | **`3.266 s`** (`tr=0`) | **`3.244 s`** (`tr=0`) | **OOM** (`20.89G/20.78G`) | **容量悬崖铁证**：净提速 **`1.202×`**（`2.392×` vs Native），常驻吞吐 **`+38.8%`**（`17.26 seq/s`） |
+| **`full-core` `B=48` (`12/chip`)** (`Exp 9g`) | `8.237 s` | `3.704 s` | — | **`3.033 s`** (`tr=0`) | **`3.009 s`** (`tr=0`) | **OOM** (`20.99G/20.78G`) | **容量悬崖实测**：相对最强可行未压缩净提速 **`1.231×`**（`2.737×` vs Native） |
+| **`full-core` `B=56` (`14/chip`)** (`Exp 9g`) | `7.762 s` | `3.899 s` | — | **`3.266 s`** (`tr=0`) | **`3.244 s`** (`tr=0`) | **OOM** (`20.89G/20.78G`) | **容量悬崖实测**：净提速 **`1.202×`**（`2.392×` vs Native），常驻吞吐 **`+38.8%`**（`17.26 seq/s`） |
 | `full-core` `B=64` (`16/chip`) (`Exp 9f`) | `6.190 s` | `4.345 s` | **`3.896 s`** (`1.589×`) | OOM（仅差 `92.9 MiB`） | OOM（差 `190.9 MiB`） | OOM（差 `~470 MiB`） | 仅流式可行，`F12` 相对连续原生桶净提速 **`1.115×`** |
 
 此外，在 8.62 GiB 全模型 100% 片上零 CPU 在线压缩 `reshard_for_rollout`（`Exp 9e`）中，`VecHash` 将总耗时从 `Exp 9b` 的 `229.8 ms` 压缩至 **`122.19 ms`**（与 Native `116.67 ms` 基本持平，4.70 GB PLE 仅差 `0.22 ms`），同时每芯片释放 **`1.909 GiB`** HBM。
@@ -392,10 +392,10 @@ $$T_{\text{unpack}} \le 5.3\text{ cyc/VREG/TC}$$
 
 在公开仓库 [`LanePack-TPU`](../README.md) 发布过程中，针对独立代码审计指出的内存边界安全、JIT 重编译、元数据核算与可复现基线问题，我们在 [`src/lanepack/`](../src/lanepack/) 与 [`benchmarks/`](../benchmarks/README.md) 中完成了全套生产级加固并在真实 4 芯片 TPU v4-8 上复测验证：
 
-1. **SMEM 越界安全与显式溢出标志位（[`src/lanepack/kv.py`](../src/lanepack/kv.py)）**：在开启 `disable_bounds_checks=True` 的全部 v1/v2 压缩器与 6 个解码/注意力消费内核中，对 `off_meta` 写入与读取两端统一执行 `jnp.minimum(..., max_out_pad / max_ovf_pad)` 安全截断，为 v1 `ul_s` 补齐 `nu < 128` 边界保护，并在输出计数张量中写入显式溢出标志位（`cnt[..., 4]` / `cnt[..., 1]`）；同步在 [`tests/test_lanepack_tpu.py`](../tests/test_lanepack_tpu.py) 中加入 `15,360` 次强制碰撞压测以验证不越界、不崩核且准确置位溢出标志。
+1. **SMEM 越界安全、显式溢出标志位与确定性无损回退（[`src/lanepack/kv.py`](../src/lanepack/kv.py)）**：在开启 `disable_bounds_checks=True` 的全部 v1/v2 压缩器与 6 个解码/注意力消费内核中，对 `off_meta` 写入与读取两端统一执行 `jnp.minimum(..., max_out_pad / max_ovf_pad)` 截断并为 v1 `ul_s` 补齐 `nu < 128` 保护；同时提供高层安全无损接口 **`SafeCompressedKVv2` / `compress_kv_v2_safe` / `decompress_kv_v2_safe` / `flash_decode_v2_safe`**，当溢出标志位非零时自动扩容重压或回退保留原始 BF16（`fallback_to_raw=False` 时抛出 `RuntimeError`），在 [`tests/test_lanepack_tpu.py`](../tests/test_lanepack_tpu.py) 中验证了中等溢出自动重压（`480` 碰撞、`retries=1`、`bit_errs=0`）、极端 `15,360` 碰撞自动回退（`fb_bit_errs=0`、`fb_attn_err=1.22e-4`）以及严格 `fail_closed=True`。
 2. **动态 HBM `bp_kv` 零重编译（[`src/lanepack/kv.py`](../src/lanepack/kv.py)）**：将 `base_exp_k` / `base_exp_v` 从 Python 编译期常量重构为 HBM 驻留张量 `bp_kv = pack_kv_base_exps(...)`，消除多 Transformer 层与动态校准导致的 JIT 重编译开销（在实测中实现 0 重编译且零性能回归）。
-3. **`HZ` 字节口径、全 `[0..255]` 直方图与 TPU 稠密/ZMO 解码器合入（[`src/lanepack/hz.py`](../src/lanepack/hz.py)）**：将 `HZEncodedTensor.e0` 收敛为 `uint8`（`1 B/lane`）并改用 `.nbytes` 严格核算；将在线编码器从硬编码 `[96, 135]` 窗口升级为全 `[0..255]` `jnp.bincount` 搜索及最坏情况防溢出默认缓冲（`mw1=24` / `mw2=24`，通过 `2^60` 偏移尺度真机回归）；将硅片验证过的 Megacore 2-TC `HZ224` 稠密与三层零尾数省略 TPU Pallas 解码器正式合入核心库。
-4. **全 65,536 种 BF16 位模式穷举与四路径公平基准**：[`tests/test_lanepack_cpu.py`](../tests/test_lanepack_cpu.py) 覆盖全部 `0x0000..0xFFFF`（含 `±0.0`、Subnormal、`±Inf`、`NaN`）100% 逐比特还原；[`benchmarks/`](../benchmarks/README.md) 中三组独立脚本同台对比 **XLA Native BF16**、**手写非压缩 Pallas**、**解压回 HBM + XLA** 与 **LanePack 融合算子**，完整复现全部主文数据（详见 [`benchmarks/README.md`](../benchmarks/README.md)）。
+3. **`HZ` 字节口径、向量化全 `[0..255]` 直方图与 TPU 稠密/ZMO 解码器合入（[`src/lanepack/hz.py`](../src/lanepack/hz.py)）**：将 `HZEncodedTensor.e0` 收敛为 `uint8`（`1 B/lane`）并改用 `.nbytes` 严格核算；将在线编码器从硬编码 `[96, 135]` 窗口升级为**向量化全 `[0..255]` 直方图搜索**（规避 TPU 上 `jnp.bincount` 标量散射降速，将 1,024 流 TPU 在线编码吞吐推升至 **`49.8 GB/s` [`HZ24`] / `44.3 GB/s` [`HZ224`]**，通过 `2^60` 偏移尺度真机回归）及最坏情况防溢出默认缓冲；将 Megacore 2-TC `HZ224` 稠密与三层零尾数省略 TPU Pallas 解码器正式合入核心库。
+4. **全 65,536 种 BF16 位模式穷举、四路径基准修复与消融复现**：[`tests/test_lanepack_cpu.py`](../tests/test_lanepack_cpu.py) 覆盖全部 `0x0000..0xFFFF`（含 `±0.0`、Subnormal、`±Inf`、`NaN`）逐比特还原；[`benchmarks/`](../benchmarks/README.md) 中五组脚本提供真实零转置 `Unpack-to-HBM + Hand-Pallas GEMM`（`diff=0.0`）、`--ablate-layout` 布局/VecHash 消融、`NF12` 风格连续 96-bit 裸机消融、KV 盈亏平衡步数、稀疏 Bitmap 基线与全量 P50/P95 波动统计。
 
 ---
 
@@ -414,7 +414,7 @@ $$T_{\text{unpack}} \le 5.3\text{ cyc/VREG/TC}$$
 7. **非融合逐层 Pallas MLP 替换（`Exp 9c`）**：在小模型（`d_model=1536`）上打断 XLA `RMSNorm + GeGLU` 融合导致端到端 Rollout 降至 `0.85×–0.94×`；须改为 `LanePack-GEMM` 持久化单核融合（`Exp 11a`）。
 8. **小模型 `lax.while_loop` 内跨层 Pallas 边界（`Exp 11a`）**：单步 `decode_step` 已达 `1.060×`，但 `d_model=1536` 在 `generate(256)` 内仍略逊 XLA 全图融合 `2%–3%`；大尺寸（14B/27B/70B）中计算/带宽占比高，稳定保持 `1.18×–1.25×`。
 9. **`full-text` 下未拆分 `reshard` 导致 `remat=True` 仍无法常驻（`Exp 9f`）**：已通过 `Exp 9g` 的 2-Stage `reshard`（`-3.33 GiB` 峰值）彻底解决。
-10. **初版 `LanePack-Attention v1` 基于 SMEM CSR 补丁难以反超手写原生 FlashDecode（`Exp 11b`）**：该边界已在 `Exp 12d` 中被双槽寄存器内 `VecHash` 补丁 + `F12 v2` 彻底打破（反超手写原生 `1.196×–1.200×` [`D=128`] 与 `1.174×–1.178×` [`D=512`]，在线压缩提速 `6.87×` 至 `191.9 GB/s`）。
+10. **初版 `LanePack-Attention v1` 基于 SMEM CSR 补丁难以反超手写原生 FlashDecode（`Exp 11b`）**：该瓶颈已在 `Exp 12d` 中通过双槽寄存器内 `VecHash` 补丁 + `F12 v2` 得到解决（相对手写原生提速 `1.198×` [`D=128`] 与 `1.170×` [`D=512`]，在线压缩达 `192 GB/s`）。
 
 ### 6.2 TPU v4 与 Mosaic Pallas 关键工程避坑清单
 
@@ -435,4 +435,4 @@ LanePack 从 TPU v4 的真实硬件微架构出发，证明了无损 BF16 张量
 后续中长期工作建议沿三条清晰路径推进：
 1. **跨节点低带宽 DCN 集群验证**：将 `Exp 12a` 零停顿 `vld.iar0/1` 的 `LanePack-HZ24 v2` / `HZ224 v2` 与 `VecHash` 在线编码接入多机 TPU 切片的数据并行与流水并行同步链路；
 2. **新一代 TPU（v5e / v5p / v6e）跨代迁移评估**：在计算/带宽比更高、VREG 容量更大的平台上复测 `LanePack-GEMM v4`、`LanePack-Attention v2` 与端到端长上下文解码；
-3. **生产服务引擎集成与论文稿件发布**：将 [`src/lanepack/`](../src/lanepack/) 对接 vLLM-TPU / JetStream，并完成配套学术论文稿件与架构图的开源发布。
+3. **生产服务引擎集成与多模型家族验证**：将 [`src/lanepack/`](../src/lanepack/) 接入支持 Paged KV Cache 与 Continuous Batching 的推理引擎（如 vLLM-TPU / JetStream），并在更多真实开源大模型家族及多芯片大模型推理场景上完成端到端实测。

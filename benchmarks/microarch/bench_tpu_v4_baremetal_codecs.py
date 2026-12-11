@@ -1,12 +1,19 @@
 """Bare-Metal TPU v4 VLIW Microarchitecture & Pipelined Codec Benchmarks.
 
-Evaluates five hand-scheduled TPU v4 VLIW decompression kernels and hardware
-microarchitecture primitives using `tpuasm` + hardware cycle counters (`LCC`):
-  - Part 1: `LanePack-F12 v2` (bit-aligned 28-op / 14-bundle = `3.50 cyc/VREG/TC`,
-    `2,457.6 GB/s/chip`) vs `LanePack-F12 v1` (32-op / 16-bundle = `4.00 cyc/VREG/TC`).
-  - Part 2: Exact `vcvt.8x128.f32.s32(T=0xffffffff)` optimal `Radix-11 v2` lower bound
-    (`9.00 cyc/VREG/TC`, `955.7 GB/s/chip`), proving `<12-bit` non-power-of-2 codecs
-    exceed the `~5.3 cyc/VREG` single-chip `1 TB/s` HBM compute budget.
+Hardware scope: Single TensorCore (`LccProbe(num_cores=1, device=0)`), with dual-TC chip
+equivalent bandwidth computed as `2 * 4096 * 1.05 / cyc_per_vreg` GB/s at 1.05 GHz.
+
+Evaluates eight hand-scheduled TPU v4 VLIW compression/decompression kernels and
+hardware microarchitecture primitives using `tpuasm` + hardware cycle counters (`LCC`):
+  - Part 1: Contiguous 96-bit `NF12`-style 12-bit unpack (39 ops / 20 bundles = `5.00 cyc/VREG/TC`,
+    `1,720.3 GB/s/chip`) vs vertical 2D-VREG `LanePack-F12 v1` (`4.00 cyc/VREG/TC`),
+    bit-aligned `LanePack-F12 v2` (28 ops / 14 bundles = `3.50 cyc/VREG/TC`, `2,457.6 GB/s/chip`),
+    bit-aligned `LanePack-F12 v2` online encode (29 ops / 15 bundles = `3.75 cyc/VREG/TC`,
+    `2,293.8 GB/s/chip`), and branchless `LanePack-F12 Z0` (`12-op 0x70`,
+    24 bundles = `6.00 cyc/VREG/TC`, `1,433.6 GB/s/chip`).
+  - Part 2: Exact `vcvt.8x128.f32.s32(T=0xffffffff)` `Radix-11 v2` unpack
+    (`9.00 cyc/VREG/TC`, `955.7 GB/s/chip`), illustrating why `<12-bit` non-power-of-2
+    division-based codecs exceed the `~5.3 cyc/VREG` HBM decode budget on TPU v4.
   - Part 3: `vsetiar.raw -> vld.iar0` pipeline latency sweep (`d = 0..8` bundles,
     pinpointing exact 4-cycle settle latency), `vsetiar.lane` 8-row gather verification,
     and zero-stall software-pipelined `LanePack-HZ24 v2` (`39.00 cyc/VREG`) & unified
@@ -42,6 +49,65 @@ bundle = _fallback_bundle
 # ==================================================================================================
 # Hand-Scheduled TPU v4 VLIW Codec Blocks
 # ==================================================================================================
+
+def nf12_contiguous_block(ping: int, with_mem: bool = True) -> str:
+    """Contiguous 96-bit (`NF12`-style: 8 x 12-bit elements packed linearly across 3 x u32 -> 4 x u32 BF16 pairs).
+
+    Tightly hand-scheduled for TPU v4 (39 VALU ops, 12 `va1`-only shifts, 7 constant VREGs ->
+    20 bundles / 4 VREGs = 5.00 cyc/VREG/TC, 97.5% VALU utilization), excluding divergent verbatim-outlier
+    lookup overhead. Constants: v22=0x000007FF, v23=0x07FF8000, v24=0x80000000, v25=0x00000700,
+    v26=0x000F8000, v27=0x07F00000, v28=bp.
+    """
+    c0, c1, c2 = (0, 1, 2) if ping == 0 else (3, 4, 5)
+    n0, n1, n2 = (3, 4, 5) if ping == 0 else (0, 1, 2)
+    ld0 = f"vld: vld.8x128 v{n0}, [vmem:0x50] ; vst: vst.8x128 [vmem:0xa0], v12 ; " if with_mem else ""
+    ld1 = f"vld: vld.8x128 v{n1}, [vmem:0x58] ; vst: vst.8x128 [vmem:0xa8], v13 ; " if with_mem else ""
+    ld2 = f"vld: vld.8x128 v{n2}, [vmem:0x60] ; " if with_mem else ""
+    st0 = "vst: vst.8x128 [vmem:0x90], v10 ; " if with_mem else ""
+    st1 = "vst: vst.8x128 [vmem:0x98], v11 ; " if with_mem else ""
+    return (
+        bundle(f"{ld0}va0: vand.8x128.u32 v14, v22, v{c0} ; va1: vshll.8x128.s32 v15, v{c0}, 0x4")
+        + bundle(f"{ld1}va0: vand.8x128.u32 v15, v23, v15 ; va1: vshll.8x128.s32 v16, v{c0}, 0x8")
+        + bundle(f"{ld2}va0: vor.8x128.u32 v14, v14, v15 ; va1: vshrl.8x128.s32 v17, v{c0}, 0x18")
+        + bundle(f"va0: vadd.8x128.s32 v14, v14, v28 ; va1: vshll.8x128.s32 v18, v{c1}, 0x8")
+        + bundle(f"va0: vand.8x128.u32 v16, v24, v16 ; va1: vshll.8x128.s32 v19, v{c1}, 0xc")
+        + bundle(f"va0: vor.8x128.u32 v10, v14, v16 ; va1: vshll.8x128.s32 v20, v{c1}, 0x10")
+        + bundle(f"{st0}va0: vand.8x128.u32 v18, v25, v18 ; va1: vshrl.8x128.s32 v21, v{c1}, 0x10")
+        + bundle(f"va0: vor.8x128.u32 v17, v17, v18 ; va1: vshrl.8x128.s32 v29, v{c1}, 0xc")
+        + bundle(f"va0: vand.8x128.u32 v19, v23, v19 ; va1: vshll.8x128.s32 v30, v{c2}, 0x14")
+        + bundle(f"va0: vor.8x128.u32 v17, v17, v19 ; va1: vshll.8x128.s32 v31, v{c2}, 0x18")
+        + bundle(f"va0: vadd.8x128.s32 v17, v17, v28 ; va1: vshrl.8x128.s32 v15, v{c2}, 0x4")
+        + bundle(f"va0: vand.8x128.u32 v20, v24, v20 ; va1: vshrl.8x128.s32 v16, v{c2}, 0x8")
+        + bundle("va0: vor.8x128.u32 v11, v17, v20 ; va1: vand.8x128.u32 v21, v22, v21")
+        + bundle(f"{st1}va0: vand.8x128.u32 v29, v26, v29 ; va1: vand.8x128.u32 v30, v27, v30")
+        + bundle("va0: vor.8x128.u32 v21, v21, v29 ; va1: vand.8x128.u32 v31, v24, v31")
+        + bundle("va0: vor.8x128.u32 v21, v21, v30 ; va1: vand.8x128.u32 v16, v22, v16")
+        + bundle("va0: vadd.8x128.s32 v21, v21, v28 ; va1: vand.8x128.u32 v15, v23, v15")
+        + bundle("va0: vor.8x128.u32 v12, v21, v31 ; va1: vor.8x128.u32 v16, v16, v15")
+        + bundle(f"va0: vadd.8x128.s32 v16, v16, v28 ; va1: vand.8x128.u32 v14, v24, v{c2}")
+        + bundle("va0: vor.8x128.u32 v13, v16, v14")
+    )
+
+
+def pack_nf12_contiguous(w0: np.ndarray, w1: np.ndarray, w2: np.ndarray, w3: np.ndarray, base: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pack 4 packed-BF16 uint32 VREGs (8 BF16s/lane) contiguously into 3 uint32 VREGs (96 bits/lane)."""
+    b_u32 = np.uint32(base)
+
+    def _to12(bf: np.ndarray) -> np.ndarray:
+        s = (bf >> np.uint32(15)) & np.uint32(1)
+        de = ((bf >> np.uint32(7)) & np.uint32(0xFF)) - b_u32
+        m = bf & np.uint32(0x7F)
+        return (s << np.uint32(11)) | (de << np.uint32(7)) | m
+
+    x0, x1 = _to12(w0 & np.uint32(0xFFFF)), _to12(w0 >> np.uint32(16))
+    x2, x3 = _to12(w1 & np.uint32(0xFFFF)), _to12(w1 >> np.uint32(16))
+    x4, x5 = _to12(w2 & np.uint32(0xFFFF)), _to12(w2 >> np.uint32(16))
+    x6, x7 = _to12(w3 & np.uint32(0xFFFF)), _to12(w3 >> np.uint32(16))
+    p0 = x0 | (x1 << np.uint32(12)) | ((x2 & np.uint32(0xFF)) << np.uint32(24))
+    p1 = (x2 >> np.uint32(8)) | (x3 << np.uint32(4)) | (x4 << np.uint32(16)) | ((x5 & np.uint32(0xF)) << np.uint32(28))
+    p2 = (x5 >> np.uint32(4)) | (x6 << np.uint32(8)) | (x7 << np.uint32(20))
+    return p0.astype(np.uint32), p1.astype(np.uint32), p2.astype(np.uint32)
+
 
 def f12_v1_block(ping: int, with_mem: bool = True) -> str:
     """Original 32-VALU-op `LanePack-F12 v1` (16 bundles / 4 VREGs = 4.00 cyc/VREG)."""
@@ -96,6 +162,76 @@ def f12_v2_block(ping: int, with_mem: bool = True) -> str:
         + bundle(f"va0: vand.8x128.u32 v22, v27, v22 ; va1: vadd.8x128.s32 v19, v19, v28")
         + bundle(f"va0: vor.8x128.u32 v21, v21, v22 ; va1: vand.8x128.u32 v20, v24, v{c1}")
         + bundle(f"va0: vor.8x128.u32 v13, v21, v23 ; va1: vor.8x128.u32 v12, v20, v19")
+    )
+
+
+def f12_v2_encode_block(ping: int, with_mem: bool = True) -> str:
+    """Bit-Aligned 29-VALU-op `LanePack-F12 v2` online encoder (15 bundles / 4 VREGs = 3.75 cyc/VREG).
+    Inputs: v0..v3 (ping=0) or v4..v7 (ping=1); outputs: v10=a0, v11=a1, v12=bb.
+    Constants: v24=0x807F807F, v25=0x80008000, v26=0x007F007F, v27=bp_val,
+    v28=0x000F000F, v29=0x00F000F0, v30=0x0F000F00, v31=0xF000F000.
+    """
+    c0, c1, c2, c3 = (0, 1, 2, 3) if ping == 0 else (4, 5, 6, 7)
+    n0, n1, n2, n3 = (4, 5, 6, 7) if ping == 0 else (0, 1, 2, 3)
+    m0 = f"vld: vld.8x128 v{n0}, [vmem:0x50] ; vst: vst.8x128 [vmem:0xb0], v10 ; " if with_mem else ""
+    m1 = f"vld: vld.8x128 v{n1}, [vmem:0x58] ; vst: vst.8x128 [vmem:0xb8], v11 ; " if with_mem else ""
+    m2 = f"vld: vld.8x128 v{n2}, [vmem:0x60] ; vst: vst.8x128 [vmem:0xc0], v12 ; " if with_mem else ""
+    m3 = f"vld: vld.8x128 v{n3}, [vmem:0x68] ; " if with_mem else ""
+    return (
+        bundle(f"{m0}va0: vand.8x128.u32 v13, v24, v{c0} ; va1: vand.8x128.u32 v14, v25, v{c1}")
+        + bundle(f"{m1}va0: vand.8x128.u32 v15, v26, v{c1} ; va1: vshrl.8x128.s32 v14, v14, 0x1")
+        + bundle(f"{m2}va0: vor.8x128.u32 v13, v13, v14 ; va1: vshll.8x128.s32 v15, v15, 0x7")
+        + bundle(f"{m3}va0: vor.8x128.u32 v10, v13, v15 ; va1: vand.8x128.u32 v16, v25, v{c3}")
+        + bundle(f"va0: vand.8x128.u32 v17, v24, v{c2} ; va1: vshrl.8x128.s32 v16, v16, 0x1")
+        + bundle(f"va0: vand.8x128.u32 v18, v26, v{c3} ; va1: vsub.8x128.s32 v19, v{c0}, v27")
+        + bundle("va0: vor.8x128.u32 v17, v17, v16 ; va1: vshll.8x128.s32 v18, v18, 0x7")
+        + bundle("va0: vor.8x128.u32 v11, v17, v18 ; va1: vshrl.8x128.s32 v19, v19, 0x7")
+        + bundle(f"va0: vsub.8x128.s32 v20, v{c1}, v27 ; va1: vsub.8x128.s32 v21, v{c2}, v27")
+        + bundle("va0: vand.8x128.u32 v19, v28, v19 ; va1: vshrl.8x128.s32 v20, v20, 0x3")
+        + bundle(f"va0: vsub.8x128.s32 v22, v{c3}, v27 ; va1: vshll.8x128.s32 v21, v21, 0x1")
+        + bundle("va0: vand.8x128.u32 v20, v29, v20 ; va1: vshll.8x128.s32 v22, v22, 0x5")
+        + bundle("va0: vand.8x128.u32 v21, v30, v21 ; va1: vor.8x128.u32 v19, v19, v20")
+        + bundle("va0: vand.8x128.u32 v22, v31, v22 ; va1: vor.8x128.u32 v21, v21, v19")
+        + bundle("va0: vor.8x128.u32 v12, v21, v22")
+    )
+
+
+def f12_z0_12op_block(ping: int, with_mem: bool = True) -> str:
+    """Branchless 12-op `0x70 Z0` zero-preserving unpacker (48 VALU ops = 24 bundles / 4 VREGs = 6.00 cyc/VREG).
+    Constants: v25=0x07800780 (e_mask), v26=0x80008000 (s_mask), v27=0x007F007F (m_mask), v28=0x08000800 (nz_mask).
+    """
+    c0, c1, c2 = (0, 1, 2) if ping == 0 else (3, 4, 5)
+    n0, n1, n2 = (3, 4, 5) if ping == 0 else (0, 1, 2)
+    ld0 = f"vld: vld.8x128 v{n0}, [vmem:0x50] ; vst: vst.8x128 [vmem:0xa0], v12 ; " if with_mem else ""
+    ld1 = f"vld: vld.8x128 v{n1}, [vmem:0x58] ; vst: vst.8x128 [vmem:0xa8], v13 ; " if with_mem else ""
+    ld2 = f"vld: vld.8x128 v{n2}, [vmem:0x60] ; " if with_mem else ""
+    st0 = "vst: vst.8x128 [vmem:0x90], v10 ; " if with_mem else ""
+    st1 = "vst: vst.8x128 [vmem:0x98], v11 ; " if with_mem else ""
+    return (
+        bundle(f"{ld0}va0: vand.8x128.u32 v14, v27, v{c0} ; va1: vshll.8x128.s32 v15, v{c0}, 0x8")
+        + bundle(f"{ld1}va0: vand.8x128.u32 v15, v26, v15 ; va1: vshll.8x128.s32 v16, v{c2}, 0x7")
+        + bundle(f"{ld2}va0: vor.8x128.u32 v14, v14, v15 ; va1: vshrl.8x128.s32 v17, v{c0}, 0x8")
+        + bundle(f"va0: vand.8x128.u32 v16, v25, v16 ; va1: vshll.8x128.s32 v18, v{c2}, 0x3")
+        + bundle(f"va0: vadd.8x128.s32 v19, v16, v25 ; va1: vshll.8x128.s32 v20, v{c1}, 0x8")
+        + bundle(f"va0: vand.8x128.u32 v19, v28, v19 ; va1: vshrl.8x128.s32 v21, v{c2}, 0x1")
+        + bundle("va0: vand.8x128.u32 v17, v27, v17 ; va1: vshll.8x128.s32 v22, v19, 0x3")
+        + bundle(f"va0: vsub.8x128.s32 v22, v22, v19 ; va1: vshrl.8x128.s32 v23, v{c1}, 0x8")
+        + bundle(f"va0: vadd.8x128.s32 v16, v16, v22 ; va1: vshrl.8x128.s32 v24, v{c2}, 0x5")
+        + bundle("va0: vor.8x128.u32 v10, v14, v16 ; va1: vand.8x128.u32 v18, v25, v18")
+        + bundle(f"{st0}va0: vand.8x128.u32 v15, v26, v{c0} ; va1: vadd.8x128.s32 v19, v18, v25")
+        + bundle("va0: vor.8x128.u32 v17, v17, v15 ; va1: vand.8x128.u32 v19, v28, v19")
+        + bundle("va0: vand.8x128.u32 v20, v26, v20 ; va1: vshll.8x128.s32 v22, v19, 0x3")
+        + bundle(f"va0: vsub.8x128.s32 v22, v22, v19 ; va1: vand.8x128.u32 v14, v27, v{c1}")
+        + bundle("va0: vadd.8x128.s32 v18, v18, v22 ; va1: vand.8x128.u32 v21, v25, v21")
+        + bundle("va0: vor.8x128.u32 v11, v17, v18 ; va1: vand.8x128.u32 v24, v25, v24")
+        + bundle(f"{st1}va0: vadd.8x128.s32 v19, v21, v25 ; va1: vadd.8x128.s32 v16, v24, v25")
+        + bundle("va0: vand.8x128.u32 v19, v28, v19 ; va1: vand.8x128.u32 v16, v28, v16")
+        + bundle("va0: vand.8x128.u32 v23, v27, v23 ; va1: vshll.8x128.s32 v22, v19, 0x3")
+        + bundle(f"va0: vand.8x128.u32 v15, v26, v{c1} ; va1: vshll.8x128.s32 v29, v16, 0x3")
+        + bundle("va0: vsub.8x128.s32 v22, v22, v19 ; va1: vor.8x128.u32 v23, v23, v15")
+        + bundle("va0: vsub.8x128.s32 v29, v29, v16 ; va1: vor.8x128.u32 v14, v14, v20")
+        + bundle("va0: vadd.8x128.s32 v21, v21, v22 ; va1: vadd.8x128.s32 v24, v24, v29")
+        + bundle("va0: vor.8x128.u32 v12, v14, v21 ; va1: vor.8x128.u32 v13, v23, v24")
     )
 
 
@@ -314,7 +450,65 @@ def run_analyze_only() -> None:
     r2 = (a1 & sm_m) | (((bb >> np.uint32(1)) & e_m) + bp)
     r3 = ((a1 << np.uint32(1)) & s_m) | ((a1 >> np.uint32(7)) & m_m) | (((bb >> np.uint32(5)) & e_m) + bp)
     assert all(np.array_equal(a, b) for a, b in zip((r0, r1, r2, r3), ws))
-    print("  [Verify] LanePack-F12 v2 bit-aligned 28-op identity (8,192 BF16): EXACT=True")
+    # Also verify 29-op online encode identity matches exact bb
+    bb_fast = (
+        (((w0 - bp) >> np.uint32(7)) & np.uint32(0x000F000F))
+        | (((w1 - bp) >> np.uint32(3)) & np.uint32(0x00F000F0))
+        | (((w2 - bp) << np.uint32(1)) & np.uint32(0x0F000F00))
+        | (((w3 - bp) << np.uint32(5)) & np.uint32(0xF000F000))
+    )
+    assert np.array_equal(bb_fast, bb)
+    print("  [Verify] LanePack-F12 v2 28-op unpack & 29-op online encode (8,192 BF16): EXACT=True")
+
+    # 1a. Verify contiguous 96-bit NF12-style 39-op unpack identity on the same 8,192 random BF16s
+    p0, p1, p2 = pack_nf12_contiguous(w0, w1, w2, w3, base)
+    nr0 = (((p0 & np.uint32(0x000007FF)) | ((p0 << np.uint32(4)) & np.uint32(0x07FF8000))) + bp) | ((p0 << np.uint32(8)) & np.uint32(0x80000000))
+    nr1 = ((((p0 >> np.uint32(24)) | ((p1 << np.uint32(8)) & np.uint32(0x00000700))) | ((p1 << np.uint32(12)) & np.uint32(0x07FF8000))) + bp) | ((p1 << np.uint32(16)) & np.uint32(0x80000000))
+    nr2 = (((((p1 >> np.uint32(16)) & np.uint32(0x000007FF)) | ((p1 >> np.uint32(12)) & np.uint32(0x000F8000))) | ((p2 << np.uint32(20)) & np.uint32(0x07F00000))) + bp) | ((p2 << np.uint32(24)) & np.uint32(0x80000000))
+    nr3 = ((((p2 >> np.uint32(8)) & np.uint32(0x000007FF)) | ((p2 >> np.uint32(4)) & np.uint32(0x07FF8000))) + bp) | (p2 & np.uint32(0x80000000))
+    assert all(np.array_equal(a, b) for a, b in zip((nr0, nr1, nr2, nr3), ws))
+    print("  [Verify] Contiguous 96-bit NF12-style 39-op unpack (8,192 BF16): EXACT=True")
+
+    # 1b. Verify 12-op 0x70 Z0 branchless zero-preserving unpack on 8,192 BF16s (25% exact ±0.0)
+    nz_m = np.uint32(0x08000800)
+    z_ws = []
+    for _ in range(4):
+        s_lo = rng.integers(0, 2, (8, 128), dtype=np.uint32) << np.uint32(15)
+        e_lo = rng.integers(113, 128, (8, 128), dtype=np.uint32) << np.uint32(7)
+        m_lo = rng.integers(0, 128, (8, 128), dtype=np.uint32)
+        z_lo = rng.random((8, 128)) < 0.25
+        lo = np.where(z_lo, s_lo, s_lo | e_lo | m_lo)
+        s_hi = rng.integers(0, 2, (8, 128), dtype=np.uint32) << np.uint32(31)
+        e_hi = rng.integers(113, 128, (8, 128), dtype=np.uint32) << np.uint32(23)
+        m_hi = rng.integers(0, 128, (8, 128), dtype=np.uint32) << np.uint32(16)
+        z_hi = rng.random((8, 128)) < 0.25
+        hi = np.where(z_hi, s_hi, s_hi | e_hi | m_hi)
+        z_ws.append((lo | hi).astype(np.uint32))
+
+    def _sm_v1(w):
+        return ((w >> np.uint32(8)) & np.uint32(0x00800080)) | (w & m_m)
+
+    def _ec_z0(w):
+        elo = (w >> np.uint32(7)) & np.uint32(0xFF)
+        ehi = (w >> np.uint32(23)) & np.uint32(0xFF)
+        clo = np.where((w & np.uint32(0x7FFF)) == 0, np.uint32(0), elo - np.uint32(112))
+        chi = np.where((w & np.uint32(0x7FFF0000)) == 0, np.uint32(0), ehi - np.uint32(112))
+        return clo | (chi << np.uint32(16))
+
+    za0 = _sm_v1(z_ws[0]) | (_sm_v1(z_ws[1]) << np.uint32(8))
+    za1 = _sm_v1(z_ws[2]) | (_sm_v1(z_ws[3]) << np.uint32(8))
+    zbb = _ec_z0(z_ws[0]) | (_ec_z0(z_ws[1]) << np.uint32(4)) | (_ec_z0(z_ws[2]) << np.uint32(8)) | (_ec_z0(z_ws[3]) << np.uint32(12))
+
+    def _exp_z0(ef):
+        nz = (ef + e_m) & nz_m
+        return ef + ((nz << np.uint32(3)) - nz)
+
+    zr0 = (za0 & m_m) | ((za0 << np.uint32(8)) & s_m) | _exp_z0((zbb << np.uint32(7)) & e_m)
+    zr1 = ((za0 >> np.uint32(8)) & m_m) | (za0 & s_m) | _exp_z0((zbb << np.uint32(3)) & e_m)
+    zr2 = (za1 & m_m) | ((za1 << np.uint32(8)) & s_m) | _exp_z0((zbb >> np.uint32(1)) & e_m)
+    zr3 = ((za1 >> np.uint32(8)) & m_m) | (za1 & s_m) | _exp_z0((zbb >> np.uint32(5)) & e_m)
+    assert all(np.array_equal(a, b) for a, b in zip((zr0, zr1, zr2, zr3), z_ws))
+    print("  [Verify] LanePack-F12 Z0 12-op 0x70 branchless zero unpack (25% ±0.0): EXACT=True")
 
     # 2. Verify Radix-11 v2 exact floor(c / 11) via FP32 multiply + truncate toward zero
     c = np.arange(121, dtype=np.int32)
@@ -339,8 +533,11 @@ def run_analyze_only() -> None:
     print("  [Verify] Unified 16-Row single-refill w1_32 L1 extraction (bpos1 even in 0..30): EXACT=True\n")
 
     specs = [
+        ("Contiguous 96-bit NF12-style (39 ops + ping-pong)", nf12_contiguous_block(0, True), 4),
         ("LanePack-F12 v1 (32 ops + vld/vst ping-pong)", f12_v1_block(0, True), 4),
         ("LanePack-F12 v2 (28 ops + vld/vst ping-pong)", f12_v2_block(0, True), 4),
+        ("LanePack-F12 v2 Online Encode (29 ops + ping-pong)", f12_v2_encode_block(0, True), 4),
+        ("LanePack-F12 Z0 (12-op 0x70 branchless zero)", f12_z0_12op_block(0, True), 4),
         ("Radix-11 v2 (T=0xffffffff + BitAligned SM)", radix11_v2_4vreg_block(), 4),
         ("LanePack-HZ24  v2 (Zero-Stall IAR + Unified L0)", hz24_v2_one_vreg_clean(), 1),
         ("LanePack-HZ224 v2 (16-Row Unified L1 + Zero-Stall)", hz224_v2_one_vreg_clean(), 1),
@@ -487,6 +684,154 @@ def run_silicon() -> None:
     ]:
         hw, mod = measure_with_model(probe, fn, 32, 64, setup, lbl, 32.0)
         summary.append((lbl, hw, mod))
+
+    # --- Part 1a: Contiguous 96-bit NF12-style Ablation (39 ops / 20 bundles = 5.00 cyc/VREG) ---
+    p0_nf, p1_nf, p2_nf = pack_nf12_contiguous(w0, w1, w2, w3, base)
+    host_nf = np.zeros((256, 128), dtype=np.uint32)
+    host_nf[80:88], host_nf[88:96], host_nf[96:104] = p0_nf, p1_nf, p2_nf
+    host_nf[104:112] = np.uint32(0x000007FF)
+    host_nf[112:120] = np.uint32(0x07FF8000)
+    host_nf[120:128] = np.uint32(0x80000000)
+    host_nf[128:136] = np.uint32(0x00000700)
+    host_nf[136:144] = np.uint32(0x000F8000)
+    host_nf[144:152] = np.uint32(0x07F00000)
+    host_nf[152:160] = bp
+    probe.x = jax.device_put(host_nf, jax.local_devices()[0])
+    setup_nf = (
+        bundle("vld: vld.8x128 v0, [vmem:0x50]")
+        + bundle("vld: vld.8x128 v1, [vmem:0x58]")
+        + bundle("vld: vld.8x128 v2, [vmem:0x60]")
+        + bundle("vld: vld.8x128 v22, [vmem:0x68]")
+        + bundle("vld: vld.8x128 v23, [vmem:0x70]")
+        + bundle("vld: vld.8x128 v24, [vmem:0x78]")
+        + bundle("vld: vld.8x128 v25, [vmem:0x80]")
+        + bundle("vld: vld.8x128 v26, [vmem:0x88]")
+        + bundle("vld: vld.8x128 v27, [vmem:0x90]")
+        + bundle("vld: vld.8x128 v28, [vmem:0x98]")
+        + bundle("misc: vnop") * 12
+    )
+    ver_nf = (
+        setup_nf
+        + nf12_contiguous_block(0, with_mem=False)
+        + bundle("misc: vnop") * 4
+        + bundle("vst: vst.8x128 [vmem:0x8], v10")
+        + bundle("vst: vst.8x128 [vmem:0x10], v11")
+        + bundle("vst: vst.8x128 [vmem:0x18], v12")
+        + bundle("vst: vst.8x128 [vmem:0x20], v13")
+        + bundle("misc: vnop") * 12
+    )
+    tiles_nf = probe.run_tiles(ver_nf, repeats=1)[0, 0]
+    exact_nf = all(np.array_equal(tiles_nf[i], ws[i]) for i in range(4))
+    print(f"  [Verify] Contiguous 96-bit NF12-style (20-bundle 39-op unpack, 8,192 BF16): EXACT={exact_nf}", flush=True)
+    assert exact_nf
+    hw, mod = measure_with_model(
+        probe, lambda n: "".join(nf12_contiguous_block(i % 2, True) for i in range(n // 4)),
+        32, 64, setup_nf, "Contiguous 96-bit NF12-style (39 ops + ping-pong)", 32.0,
+    )
+    summary.insert(0, ("Contiguous 96-bit NF12-style (39 ops + ping-pong)", hw, mod))
+
+    # --- Part 1b: Bit-Aligned F12 v2 Online Encode (29 ops = 3.75 cyc/VREG) & 12-op 0x70 Z0 (6.00 cyc/VREG) ---
+    host_e = np.zeros((256, 128), dtype=np.uint32)
+    host_e[80:88], host_e[88:96], host_e[96:104], host_e[104:112] = w0, w1, w2, w3
+    host_e[112:120] = np.uint32(0x807F807F)
+    host_e[120:128] = np.uint32(0x80008000)
+    host_e[128:136] = np.uint32(0x007F007F)
+    host_e[136:144] = bp
+    host_e[144:152] = np.uint32(0x000F000F)
+    host_e[152:160] = np.uint32(0x00F000F0)
+    host_e[160:168] = np.uint32(0x0F000F00)
+    host_e[168:176] = np.uint32(0xF000F000)
+    probe.x = jax.device_put(host_e, jax.local_devices()[0])
+    setup_e = (
+        bundle("vld: vld.8x128 v0, [vmem:0x50]")
+        + bundle("vld: vld.8x128 v1, [vmem:0x58]")
+        + bundle("vld: vld.8x128 v2, [vmem:0x60]")
+        + bundle("vld: vld.8x128 v3, [vmem:0x68]")
+        + bundle("vld: vld.8x128 v24, [vmem:0x70]")
+        + bundle("vld: vld.8x128 v25, [vmem:0x78]")
+        + bundle("vld: vld.8x128 v26, [vmem:0x80]")
+        + bundle("vld: vld.8x128 v27, [vmem:0x88]")
+        + bundle("vld: vld.8x128 v28, [vmem:0x90]")
+        + bundle("vld: vld.8x128 v29, [vmem:0x98]")
+        + bundle("vld: vld.8x128 v30, [vmem:0xa0]")
+        + bundle("vld: vld.8x128 v31, [vmem:0xa8]")
+        + bundle("misc: vnop") * 12
+    )
+    ver_e = (
+        setup_e
+        + f12_v2_encode_block(0, with_mem=False)
+        + bundle("misc: vnop") * 4
+        + bundle("vst: vst.8x128 [vmem:0x8], v10")
+        + bundle("vst: vst.8x128 [vmem:0x10], v11")
+        + bundle("vst: vst.8x128 [vmem:0x18], v12")
+        + bundle("misc: vnop") * 12
+    )
+    tiles_e = probe.run_tiles(ver_e, repeats=1)[0, 0]
+    exact_e = bool(np.array_equal(tiles_e[0], a0) and np.array_equal(tiles_e[1], a1) and np.array_equal(tiles_e[2], bb))
+    print(f"  [Verify] LanePack-F12 v2 Online Encode (15-bundle bit-aligned, 8,192 BF16): EXACT={exact_e}", flush=True)
+    assert exact_e
+    hw, mod = measure_with_model(
+        probe, lambda n: "".join(f12_v2_encode_block(i % 2, True) for i in range(n // 4)),
+        32, 64, setup_e, "LanePack-F12 v2 Online Encode (29 ops + ping-pong)", 32.0,
+    )
+    summary.append(("LanePack-F12 v2 Online Encode (29 ops + ping-pong)", hw, mod))
+
+    # Branchless 12-op 0x70 Z0 verification + LCC
+    z_ws = []
+    for _ in range(4):
+        s_lo = rng.integers(0, 2, (8, 128), dtype=np.uint32) << np.uint32(15)
+        e_lo = rng.integers(113, 128, (8, 128), dtype=np.uint32) << np.uint32(7)
+        m_lo = rng.integers(0, 128, (8, 128), dtype=np.uint32)
+        lo = np.where(rng.random((8, 128)) < 0.25, s_lo, s_lo | e_lo | m_lo)
+        s_hi = rng.integers(0, 2, (8, 128), dtype=np.uint32) << np.uint32(31)
+        e_hi = rng.integers(113, 128, (8, 128), dtype=np.uint32) << np.uint32(23)
+        m_hi = rng.integers(0, 128, (8, 128), dtype=np.uint32) << np.uint32(16)
+        hi = np.where(rng.random((8, 128)) < 0.25, s_hi, s_hi | e_hi | m_hi)
+        z_ws.append((lo | hi).astype(np.uint32))
+    sm_v1 = lambda w: ((w >> np.uint32(8)) & np.uint32(0x00800080)) | (w & np.uint32(0x007F007F))
+    ec_z0 = lambda w: (
+        np.where((w & np.uint32(0x7FFF)) == 0, np.uint32(0), ((w >> np.uint32(7)) & np.uint32(0xFF)) - np.uint32(112))
+        | (np.where((w & np.uint32(0x7FFF0000)) == 0, np.uint32(0), ((w >> np.uint32(23)) & np.uint32(0xFF)) - np.uint32(112)) << np.uint32(16))
+    )
+    za0 = sm_v1(z_ws[0]) | (sm_v1(z_ws[1]) << np.uint32(8))
+    za1 = sm_v1(z_ws[2]) | (sm_v1(z_ws[3]) << np.uint32(8))
+    zbb = ec_z0(z_ws[0]) | (ec_z0(z_ws[1]) << np.uint32(4)) | (ec_z0(z_ws[2]) << np.uint32(8)) | (ec_z0(z_ws[3]) << np.uint32(12))
+    host_z = np.zeros((256, 128), dtype=np.uint32)
+    host_z[80:88], host_z[88:96], host_z[96:104] = za0, za1, zbb
+    host_z[112:120] = np.uint32(0x07800780)
+    host_z[120:128] = np.uint32(0x80008000)
+    host_z[128:136] = np.uint32(0x007F007F)
+    host_z[136:144] = np.uint32(0x08000800)
+    probe.x = jax.device_put(host_z, jax.local_devices()[0])
+    setup_z = (
+        bundle("vld: vld.8x128 v0, [vmem:0x50]")
+        + bundle("vld: vld.8x128 v1, [vmem:0x58]")
+        + bundle("vld: vld.8x128 v2, [vmem:0x60]")
+        + bundle("vld: vld.8x128 v25, [vmem:0x70]")
+        + bundle("vld: vld.8x128 v26, [vmem:0x78]")
+        + bundle("vld: vld.8x128 v27, [vmem:0x80]")
+        + bundle("vld: vld.8x128 v28, [vmem:0x88]")
+        + bundle("misc: vnop") * 12
+    )
+    ver_z = (
+        setup_z
+        + f12_z0_12op_block(0, with_mem=False)
+        + bundle("misc: vnop") * 4
+        + bundle("vst: vst.8x128 [vmem:0x8], v10")
+        + bundle("vst: vst.8x128 [vmem:0x10], v11")
+        + bundle("vst: vst.8x128 [vmem:0x18], v12")
+        + bundle("vst: vst.8x128 [vmem:0x20], v13")
+        + bundle("misc: vnop") * 12
+    )
+    tiles_z = probe.run_tiles(ver_z, repeats=1)[0, 0]
+    exact_z = all(np.array_equal(tiles_z[i], z_ws[i]) for i in range(4))
+    print(f"  [Verify] LanePack-F12 Z0 (24-bundle 12-op 0x70 branchless zero, 25% ±0.0): EXACT={exact_z}", flush=True)
+    assert exact_z
+    hw, mod = measure_with_model(
+        probe, lambda n: "".join(f12_z0_12op_block(i % 2, True) for i in range(n // 4)),
+        32, 64, setup_z, "LanePack-F12 Z0 (12-op 0x70 branchless zero)", 32.0,
+    )
+    summary.append(("LanePack-F12 Z0 (12-op 0x70 branchless zero)", hw, mod))
 
     # --- Part 2: Optimal Radix-11 v2 ---
     print("\nPART 2: Exact `vcvt.8x128.f32.s32(T=0xffffffff)` Optimal `Radix-11 v2` Floor", flush=True)

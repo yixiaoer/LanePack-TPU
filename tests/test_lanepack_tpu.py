@@ -321,9 +321,8 @@ def test_kv_and_attention_tpu():
     assert float(np.max(np.abs(o_d1 - o_v2))) == 0.0, "Dynamic base_exp Attention v2 mismatch!"
     print("      KV/Attn v2 Dynamic base_exp (0 recompiles across scales): bit-exact=True PASS")
 
-    # --- SMEM Overflow Safety Stress Test (force >max_ovf_task triple collisions -> clamped, 0 OOB crash) ---
-    kv_ovf = np.asarray(kv_raw).copy()
-    # Deliberately set all K/V elements in 400 lanes to an extreme out-of-window exponent to overflow max_ovf_task=128
+    # --- SMEM Overflow Safety + Deterministic Lossless Fallback Stress Test ---
+    # 1. Low-level kernel clamping & overflow_flag=1 under forced >max_ovf_task triple collisions
     kv_ovf_u16 = np.asarray(jax.lax.bitcast_convert_type(kv_raw, jnp.uint16)).copy()
     kv_ovf_u16[:, :, :, ::4, :16] = np.uint16(0x0281)
     kv_ovf_bf = jax.lax.bitcast_convert_type(jnp.asarray(kv_ovf_u16), jnp.bfloat16)
@@ -338,7 +337,45 @@ def test_kv_and_attention_tpu():
     assert int(offs_valid.max()) <= 128 and int(offs_valid.min()) >= 0, f"Expected clamped off_meta in [0, 128], got [{offs_valid.min()}, {offs_valid.max()}]"
     jax.block_until_ready(dec_sm(cs_o, vhs_o, offs_o, locs_o, vals_o))
     jax.block_until_ready(att_sm(Q_raw, cs_o, vhs_o, offs_o, locs_o, vals_o))
-    print(f"      KV/Attn v2 SMEM Overflow Clamping Stress: true_ovf={int(cnts_np[...,0].max())}, flag=1, max_off={int(offs_valid.max())}<=128 PASS")
+
+    # 2. Safe lossless retry path: moderate overflow (~480 collisions) retries with enlarged buffer -> still compressed & bit-exact!
+    kv_mod_u16 = np.asarray(jax.lax.bitcast_convert_type(kv_raw, jnp.uint16)).copy()
+    kv_mod_u16[:, :, 0, ::32, :8] = np.uint16(0x0281)
+    kv_mod_bf = jax.lax.bitcast_convert_type(jnp.asarray(kv_mod_u16), jnp.bfloat16)
+    safe_retry = lp.compress_kv_v2_safe(kv_mod_bf, bk, bv, max_ovf_task=128, max_retries=2, max_smem_ovf=2048)
+    rec_retry_u16 = np.asarray(jax.lax.bitcast_convert_type(lp.decompress_kv_v2_safe(safe_retry), jnp.uint16))
+    assert np.array_equal(rec_retry_u16, kv_mod_u16), "Safe retry path was not bit-exact!"
+    assert safe_retry.overflow_detected and safe_retry.retries_used >= 1 and not safe_retry.is_fallback, (
+        f"Expected retry to absorb moderate overflow without fallback, got {safe_retry}"
+    )
+
+    # 3. Safe lossless raw fallback path: extreme overflow (>max_smem_ovf) retains raw BF16 -> 0 bit errors & exact attention!
+    safe_fb = lp.compress_kv_v2_safe(kv_ovf_bf, bk, bv, max_ovf_task=128, max_retries=1, max_smem_ovf=1024, fallback_to_raw=True)
+    assert safe_fb.is_fallback and safe_fb.overflow_detected
+    rec_fb_u16 = np.asarray(jax.lax.bitcast_convert_type(lp.decompress_kv_v2_safe(safe_fb), jnp.uint16))
+    assert np.array_equal(rec_fb_u16, kv_ovf_u16), "Safe fallback decompression was not bit-exact!"
+    o_fb = np.asarray(lp.flash_decode_v2_safe(Q_raw, safe_fb, scale=scale128), dtype=np.float32)
+    kv_ovf_5 = kv_ovf_bf.reshape(2, n_tasks_tc, n_chunks, subs_per_chunk, 2, 4, 128, 128)
+    k_ovf_ref = kv_ovf_5[:, :, :, :, 0].transpose(0, 1, 2, 3, 4, 6, 5).reshape(2, n_tasks_tc, P_ctx, 128)
+    v_ovf_ref = kv_ovf_5[:, :, :, :, 1].reshape(2, n_tasks_tc, P_ctx, 128)
+    s_ovf_ref = jnp.einsum("ctqd,ctpd->ctqp", Q_raw.astype(jnp.float32), k_ovf_ref.astype(jnp.float32)) * scale128
+    p_ovf_ref = jax.nn.softmax(s_ovf_ref, axis=-1).astype(jnp.bfloat16)
+    o_ovf_ref = np.asarray(jnp.einsum("ctqp,ctpd->ctqd", p_ovf_ref.astype(jnp.float32), v_ovf_ref.astype(jnp.float32)).astype(jnp.bfloat16), dtype=np.float32)
+    fb_attn_err = float(np.max(np.abs(o_fb - o_ovf_ref)))
+    assert fb_attn_err < 1e-2, f"Safe fallback attention error too large: {fb_attn_err}"
+
+    # 4. Strict fail-closed mode: fallback_to_raw=False must raise RuntimeError rather than silently returning truncated KV
+    raised = False
+    try:
+        lp.compress_kv_v2_safe(kv_ovf_bf, bk, bv, max_ovf_task=128, max_retries=0, max_smem_ovf=128, fallback_to_raw=False)
+    except RuntimeError:
+        raised = True
+    assert raised, "Expected RuntimeError when overflow occurs with fallback_to_raw=False"
+    print(
+        f"      KV/Attn v2 Overflow Safety + Lossless Fallback: true_ovf={int(cnts_np[...,0].max())}, "
+        f"retry_ovf={safe_retry.max_true_overflow}(retries={safe_retry.retries_used}), "
+        f"fb_bit_errs=0, fb_attn_err={fb_attn_err:.2e}, fail_closed=True PASS"
+    )
 
 
 def main():

@@ -1,13 +1,20 @@
 """Fair 4-Path Benchmark for `LanePack-KV v2` & `LanePack-Attention v2` on TPU (`D=128` & `D=512`).
 
+Hardware scope: Single-Chip 2-TC Megacore (`jax.devices()[0]`).
+Workload scope: Synthetic KV tensors with controlled outlier injection (~0.042% outliers).
+
 Compares four execution paths at long contexts (`P = 8k, 16k, 32k`, `subs_per_chunk = 4`):
-  1. XLA Native Attention        (`jax.jit` FP32 Q@K^T + softmax + P@V)
+  1. XLA Native Attention        (`jax.jit` FP32 Q@K^T + softmax + P@V on exact unpacked K/V)
   2. Hand-Written FlashDecode    (identical dual-MXU online softmax tiling on raw BF16 KV)
   3. Decompress-to-HBM + XLA     (`build_vechash_kv_v2_decompressor` followed by XLA Attention)
   4. LanePack-Attention v2       (fused 28-op F12 v2 + 2-slot InReg VecHash FlashDecode)
 
-Also measures 100% on-TPU online lossless KV compression throughput (GB/s), HBM footprint savings,
-100% SHA-256 KV roundtrip, and exact `max|v2 - Hand-Written FlashDecode| == 0.0`.
+Also reports:
+  - P50 / P95 / min-max latency statistics and JAX / jaxlib / libtpu versions
+  - 100% on-TPU online lossless KV compression throughput (GB/s) and HBM footprint
+  - Online KV Break-even decode steps `N_be = ceil(T_encode / (T_hand - T_lp))`
+  - Effective KV Bandwidth (`raw_bytes / t`) and estimated physical compressed HBM traffic BW
+  - 100% SHA-256 KV roundtrip and exact `max|v2 - Hand-Written FlashDecode| == 0.0`
 
 Usage:
   python benchmarks/bench_kv_attention_4path.py
@@ -16,6 +23,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from importlib import metadata as importlib_metadata
 import math
 import os
 import sys
@@ -32,7 +40,16 @@ import jax.numpy as jnp
 import lanepack as lp
 
 
-def bench_ms(fn, args, warmup: int = 3, iters: int = 20) -> float:
+def env_summary() -> str:
+    def _ver(pkg: str) -> str:
+        try:
+            return importlib_metadata.version(pkg)
+        except Exception:
+            return "unknown"
+    return f"jax={jax.__version__}, jaxlib={_ver('jaxlib')}, libtpu={_ver('libtpu')}"
+
+
+def bench_stats_ms(fn, args, warmup: int = 3, iters: int = 20) -> tuple[float, float, float, float]:
     o = fn(*args); jax.tree.map(lambda x: x.block_until_ready(), o); del o
     for _ in range(warmup - 1):
         o = fn(*args); jax.tree.map(lambda x: x.block_until_ready(), o); del o
@@ -42,7 +59,8 @@ def bench_ms(fn, args, warmup: int = 3, iters: int = 20) -> float:
         o = fn(*args); jax.tree.map(lambda x: x.block_until_ready(), o)
         ts.append((time.perf_counter() - t0) * 1e3)
         del o
-    return float(np.median(ts))
+    arr = np.asarray(ts, dtype=np.float64)
+    return float(np.median(arr)), float(np.percentile(arr, 95)), float(arr.min()), float(arr.max())
 
 
 def build_native_flash_decode_d128(n_tasks_tc: int, n_chunks: int, subs_per_chunk: int, scale: float):
@@ -218,13 +236,18 @@ def run_d128(dev0, rng, contexts: list[int]) -> None:
     for P_ctx in contexts:
         n_chunks = P_ctx // (subs_per_chunk * 512)
         raw_mb = 2 * n_tasks_tc * n_chunks * (subs_per_chunk * 2 * 512) * 128 * 2 / 1e6
-        print(f"\n=== D=128 (64 KV heads, 16 Q/head, subs_per_chunk=4) | P={P_ctx:,} | Raw KV={raw_mb:.1f} MB ===", flush=True)
+        print(f"\n=== Synthetic D=128 (Single-Chip 2-TC | 64 KV heads, 16 Q/head, subs_per_chunk=4) | P={P_ctx:,} | Raw KV={raw_mb:.1f} MB ===", flush=True)
 
         kv_raw, b_exp = make_kv_pair(rng, (2, n_tasks_tc, n_chunks, subs_per_chunk * 2 * 512, 128), device=dev0)
         q_raw = jax.device_put(jnp.asarray(rng.standard_normal((2, n_tasks_tc, 16, 128), dtype=np.float32) * 0.5, dtype=jnp.bfloat16), dev0)
-        # Standard [2, T, P, 128] K/V views for XLA Native Attention baseline
-        k_std = jax.device_put(jnp.asarray(rng.standard_normal((2, n_tasks_tc, P_ctx, 128), dtype=np.float32) * 0.4, dtype=jnp.bfloat16), dev0)
-        v_std = jax.device_put(jnp.asarray(rng.standard_normal((2, n_tasks_tc, P_ctx, 128), dtype=np.float32) * 0.4, dtype=jnp.bfloat16), dev0)
+        # Exact [2, T, P, 128] K/V views derived from kv_raw so all 4 paths compute on identical KV values
+        kv_5d = kv_raw.reshape(2, n_tasks_tc, n_chunks, subs_per_chunk, 2, 512, 128)
+        k_std = jax.device_put(
+            kv_5d[:, :, :, :, 0].reshape(2, n_tasks_tc, n_chunks * subs_per_chunk * 4, 128, 128).transpose(0, 1, 2, 4, 3).reshape(2, n_tasks_tc, P_ctx, 128),
+            dev0,
+        )
+        v_std = jax.device_put(kv_5d[:, :, :, :, 1].reshape(2, n_tasks_tc, P_ctx, 128), dev0)
+        del kv_5d
 
         max_ovf = max(256, n_chunks * 16)
         bp_kv = jax.device_put(lp.pack_kv_base_exps(b_exp, b_exp), dev0)
@@ -247,7 +270,7 @@ def run_d128(dev0, rng, contexts: list[int]) -> None:
             v_d = kv5[:, :, :, :, 1].reshape(2, n_tasks_tc, P_ctx, 128)
             return xla_attn(q, k_d, v_d)
 
-        t_enc = bench_ms(enc_v2, (kv_raw, bp_kv), warmup=2, iters=12)
+        t_enc, t_enc_p95, _, _ = bench_stats_ms(enc_v2, (kv_raw, bp_kv), warmup=2, iters=12)
         c2, vh2, off2, loc2, val2, cnt2 = enc_v2(kv_raw, bp_kv)
         assert int(np.asarray(cnt2)[..., 1].max()) == 0, "KV v2 overflow flag set!"
         hbm_mb = (c2.nbytes + vh2.nbytes + off2.nbytes + loc2.nbytes + val2.nbytes) / 1e6
@@ -259,21 +282,44 @@ def run_d128(dev0, rng, contexts: list[int]) -> None:
         ), "KV v2 bit-exact roundtrip failed!"
         del kv_rec
 
+        o_xla = np.asarray(xla_attn(q_raw, k_std, v_std), dtype=np.float32)
+        o_dec_xla = np.asarray(dec_plus_xla(q_raw, c2, vh2, off2, loc2, val2, bp_kv), dtype=np.float32)
         o_v2 = np.asarray(att_v2(q_raw, c2, vh2, off2, loc2, val2, bp_kv), dtype=np.float32)
         o_nat = np.asarray(nat_fd(q_raw, kv_raw), dtype=np.float32)
-        diff = float(np.max(np.abs(o_v2 - o_nat)))
-        assert diff == 0.0, f"Attention v2 vs Hand-FlashDecode diff={diff}"
+        diff_hand = float(np.max(np.abs(o_v2 - o_nat)))
+        diff_dec_xla = float(np.max(np.abs(o_dec_xla - o_xla)))
+        rel_v2_xla = float(np.linalg.norm(o_v2 - o_xla) / (np.linalg.norm(o_xla) + 1e-12))
+        assert diff_hand == 0.0, f"Attention v2 vs Hand-FlashDecode diff={diff_hand}"
+        assert diff_dec_xla == 0.0, f"Dec+XLA vs XLA diff={diff_dec_xla}"
+        assert rel_v2_xla < 1e-2, f"Attention v2 vs XLA relL2={rel_v2_xla}"
 
-        t_xla = bench_ms(xla_attn, (q_raw, k_std, v_std))
-        t_nat = bench_ms(nat_fd, (q_raw, kv_raw))
-        t_dec_xla = bench_ms(dec_plus_xla, (q_raw, c2, vh2, off2, loc2, val2, bp_kv), warmup=2, iters=10)
-        t_v2 = bench_ms(att_v2, (q_raw, c2, vh2, off2, loc2, val2, bp_kv))
+        t_xla, t_xla_p95, _, _ = bench_stats_ms(xla_attn, (q_raw, k_std, v_std))
+        t_nat, t_nat_p95, _, _ = bench_stats_ms(nat_fd, (q_raw, kv_raw))
+        t_dec_xla, t_dec_p95, _, _ = bench_stats_ms(dec_plus_xla, (q_raw, c2, vh2, off2, loc2, val2, bp_kv), warmup=2, iters=10)
+        t_v2, t_v2_p95, t_v2_min, t_v2_max = bench_stats_ms(att_v2, (q_raw, c2, vh2, off2, loc2, val2, bp_kv))
 
-        print(f"  Online KV v2 Encode : {t_enc:6.2f} ms ({raw_mb/t_enc:5.1f} GB/s) | HBM={hbm_mb:.1f} MB ({100*hbm_mb/raw_mb:.2f}%) | EXACT=True", flush=True)
+        eff_bw = raw_mb / t_v2
+        est_phys_bw = hbm_mb / t_v2
+        be_hand = math.ceil(t_enc / (t_nat - t_v2)) if t_nat > t_v2 else None
+        be_xla = math.ceil(t_enc / (t_xla - t_v2)) if t_xla > t_v2 else None
+        be_hand_s = f"{be_hand}" if be_hand is not None else "N/A"
+        be_xla_s = f"{be_xla}" if be_xla is not None else "N/A"
+
         print(
-            f"  4-Path Attention    : XLA={t_xla:6.3f}ms | Hand-FD={t_nat:6.3f}ms | Dec+XLA={t_dec_xla:6.3f}ms | "
-            f"LanePack-v2={t_v2:6.3f}ms ({raw_mb/t_v2:5.1f} GB/s) | "
-            f"vs XLA={t_xla/t_v2:.2f}x | vs Hand-FD={t_nat/t_v2:.3f}x | diff={diff:.1e}",
+            f"  Online KV v2 Encode : P50={t_enc:6.2f}ms (P95={t_enc_p95:6.2f}ms) | {raw_mb/t_enc:5.1f} GB/s | "
+            f"HBM={hbm_mb:.1f} MB ({100*hbm_mb/raw_mb:.2f}%) | EXACT=True",
+            flush=True,
+        )
+        print(
+            f"  4-Path Attention P50: XLA={t_xla:6.3f}ms(P95={t_xla_p95:6.3f}) | Hand-FD={t_nat:6.3f}ms(P95={t_nat_p95:6.3f}) | "
+            f"Dec+XLA={t_dec_xla:6.3f}ms(P95={t_dec_p95:6.3f}) | LanePack-v2={t_v2:6.3f}ms(P95={t_v2_p95:6.3f}, [{t_v2_min:.3f},{t_v2_max:.3f}])",
+            flush=True,
+        )
+        print(
+            f"  Speedup & Break-even: vs XLA={t_xla/t_v2:.2f}x | vs Hand-FD={t_nat/t_v2:.3f}x | vs Dec+XLA={t_dec_xla/t_v2:.2f}x | "
+            f"EffBW={eff_bw:5.1f} GB/s (Est.Phys={est_phys_bw:5.1f} GB/s) | "
+            f"Break-even steps: vs Hand-FD={be_hand_s}, vs XLA={be_xla_s} | "
+            f"max|v2-Hand|={diff_hand:.1e}, max|DecXLA-XLA|={diff_dec_xla:.1e}, relL2(v2,XLA)={rel_v2_xla:.2e}",
             flush=True,
         )
         del kv_raw, q_raw, k_std, v_std, c2, vh2, off2, loc2, val2, cnt2
@@ -284,12 +330,14 @@ def run_d512(dev0, rng) -> None:
     P_ctx = n_chunks * subs_per_chunk * 128
     raw_mb = 2 * n_tasks_tc * n_chunks * (subs_per_chunk * 2 * 512) * 128 * 2 / 1e6
     scale = 1.0 / math.sqrt(512.0)
-    print(f"\n=== Global D=512 (16 KV heads, 16 Q/head, subs_per_chunk=4) | P={P_ctx:,} | Raw KV={raw_mb:.1f} MB ===", flush=True)
+    print(f"\n=== Synthetic Global D=512 (Single-Chip 2-TC | 16 KV heads, 16 Q/head, subs_per_chunk=4) | P={P_ctx:,} | Raw KV={raw_mb:.1f} MB ===", flush=True)
 
     kv_raw, b_exp = make_kv_pair(rng, (2, n_tasks_tc, n_chunks, subs_per_chunk * 2 * 512, 128), device=dev0)
     q_raw = jax.device_put(jnp.asarray(rng.standard_normal((2, n_tasks_tc, 16, 512), dtype=np.float32) * 0.5, dtype=jnp.bfloat16), dev0)
-    k_std = jax.device_put(jnp.asarray(rng.standard_normal((2, n_tasks_tc, P_ctx, 512), dtype=np.float32) * 0.4, dtype=jnp.bfloat16), dev0)
-    v_std = jax.device_put(jnp.asarray(rng.standard_normal((2, n_tasks_tc, P_ctx, 512), dtype=np.float32) * 0.4, dtype=jnp.bfloat16), dev0)
+    kv_5d = kv_raw.reshape(2, n_tasks_tc, n_chunks, subs_per_chunk, 2, 4, 128, 128)
+    k_std = jax.device_put(kv_5d[:, :, :, :, 0].transpose(0, 1, 2, 3, 6, 4, 5).reshape(2, n_tasks_tc, P_ctx, 512), dev0)
+    v_std = jax.device_put(kv_5d[:, :, :, :, 1].transpose(0, 1, 2, 3, 5, 4, 6).reshape(2, n_tasks_tc, P_ctx, 512), dev0)
+    del kv_5d
 
     max_ovf = 1024
     bp_kv = jax.device_put(lp.pack_kv_base_exps(b_exp, b_exp), dev0)
@@ -312,26 +360,49 @@ def run_d512(dev0, rng) -> None:
         v_d = kv5[:, :, :, :, 1].transpose(0, 1, 2, 3, 5, 4, 6).reshape(2, n_tasks_tc, P_ctx, 512)
         return xla_attn(q, k_d, v_d)
 
-    t_enc = bench_ms(enc_v2, (kv_raw, bp_kv), warmup=2, iters=10)
+    t_enc, t_enc_p95, _, _ = bench_stats_ms(enc_v2, (kv_raw, bp_kv), warmup=2, iters=10)
     c2, vh2, off2, loc2, val2, cnt2 = enc_v2(kv_raw, bp_kv)
     assert int(np.asarray(cnt2)[..., 1].max()) == 0
     hbm_mb = (c2.nbytes + vh2.nbytes + off2.nbytes + loc2.nbytes + val2.nbytes) / 1e6
 
+    o_xla = np.asarray(xla_attn(q_raw, k_std, v_std), dtype=np.float32)
+    o_dec_xla = np.asarray(dec_plus_xla(q_raw, c2, vh2, off2, loc2, val2, bp_kv), dtype=np.float32)
     o_v2 = np.asarray(att_v2(q_raw, c2, vh2, off2, loc2, val2, bp_kv), dtype=np.float32)
     o_nat = np.asarray(nat_fd(q_raw, kv_raw), dtype=np.float32)
-    diff = float(np.max(np.abs(o_v2 - o_nat)))
-    assert diff == 0.0, f"D=512 v2 diff={diff}"
+    diff_hand = float(np.max(np.abs(o_v2 - o_nat)))
+    diff_dec_xla = float(np.max(np.abs(o_dec_xla - o_xla)))
+    rel_v2_xla = float(np.linalg.norm(o_v2 - o_xla) / (np.linalg.norm(o_xla) + 1e-12))
+    assert diff_hand == 0.0, f"D=512 v2 diff={diff_hand}"
+    assert diff_dec_xla == 0.0, f"D=512 Dec+XLA vs XLA diff={diff_dec_xla}"
+    assert rel_v2_xla < 1e-2, f"D=512 v2 vs XLA relL2={rel_v2_xla}"
 
-    t_xla = bench_ms(xla_attn, (q_raw, k_std, v_std))
-    t_nat = bench_ms(nat_fd, (q_raw, kv_raw))
-    t_dec_xla = bench_ms(dec_plus_xla, (q_raw, c2, vh2, off2, loc2, val2, bp_kv), warmup=2, iters=10)
-    t_v2 = bench_ms(att_v2, (q_raw, c2, vh2, off2, loc2, val2, bp_kv))
+    t_xla, t_xla_p95, _, _ = bench_stats_ms(xla_attn, (q_raw, k_std, v_std))
+    t_nat, t_nat_p95, _, _ = bench_stats_ms(nat_fd, (q_raw, kv_raw))
+    t_dec_xla, t_dec_p95, _, _ = bench_stats_ms(dec_plus_xla, (q_raw, c2, vh2, off2, loc2, val2, bp_kv), warmup=2, iters=10)
+    t_v2, t_v2_p95, t_v2_min, t_v2_max = bench_stats_ms(att_v2, (q_raw, c2, vh2, off2, loc2, val2, bp_kv))
 
-    print(f"  Online KV v2 Encode : {t_enc:6.2f} ms ({raw_mb/t_enc:5.1f} GB/s) | HBM={hbm_mb:.1f} MB ({100*hbm_mb/raw_mb:.2f}%)", flush=True)
+    eff_bw = raw_mb / t_v2
+    est_phys_bw = hbm_mb / t_v2
+    be_hand = math.ceil(t_enc / (t_nat - t_v2)) if t_nat > t_v2 else None
+    be_xla = math.ceil(t_enc / (t_xla - t_v2)) if t_xla > t_v2 else None
+    be_hand_s = f"{be_hand}" if be_hand is not None else "N/A"
+    be_xla_s = f"{be_xla}" if be_xla is not None else "N/A"
+
     print(
-        f"  4-Path Attention    : XLA={t_xla:6.3f}ms | Hand-FD={t_nat:6.3f}ms | Dec+XLA={t_dec_xla:6.3f}ms | "
-        f"LanePack-v2={t_v2:6.3f}ms ({raw_mb/t_v2:5.1f} GB/s) | "
-        f"vs XLA={t_xla/t_v2:.2f}x | vs Hand-FD={t_nat/t_v2:.3f}x | diff={diff:.1e}",
+        f"  Online KV v2 Encode : P50={t_enc:6.2f}ms (P95={t_enc_p95:6.2f}ms) | {raw_mb/t_enc:5.1f} GB/s | "
+        f"HBM={hbm_mb:.1f} MB ({100*hbm_mb/raw_mb:.2f}%)",
+        flush=True,
+    )
+    print(
+        f"  4-Path Attention P50: XLA={t_xla:6.3f}ms(P95={t_xla_p95:6.3f}) | Hand-FD={t_nat:6.3f}ms(P95={t_nat_p95:6.3f}) | "
+        f"Dec+XLA={t_dec_xla:6.3f}ms(P95={t_dec_p95:6.3f}) | LanePack-v2={t_v2:6.3f}ms(P95={t_v2_p95:6.3f}, [{t_v2_min:.3f},{t_v2_max:.3f}])",
+        flush=True,
+    )
+    print(
+        f"  Speedup & Break-even: vs XLA={t_xla/t_v2:.2f}x | vs Hand-FD={t_nat/t_v2:.3f}x | vs Dec+XLA={t_dec_xla/t_v2:.2f}x | "
+        f"EffBW={eff_bw:5.1f} GB/s (Est.Phys={est_phys_bw:5.1f} GB/s) | "
+        f"Break-even steps: vs Hand-FD={be_hand_s}, vs XLA={be_xla_s} | "
+        f"max|v2-Hand|={diff_hand:.1e}, max|DecXLA-XLA|={diff_dec_xla:.1e}, relL2(v2,XLA)={rel_v2_xla:.2e}",
         flush=True,
     )
 
@@ -340,7 +411,11 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--contexts", nargs="+", type=int, default=[8192, 16384, 32768])
     args = ap.parse_args()
-    print(f"LanePack-KV & Attention v2 4-Path Benchmark | devices={jax.devices()}", flush=True)
+    print(
+        f"LanePack-KV & Attention v2 4-Path Benchmark (Single-Chip 2-TC Megacore | Synthetic KV) | "
+        f"{env_summary()} | active_device={jax.devices()[0]} (visible={len(jax.devices())})",
+        flush=True,
+    )
     dev0 = jax.devices()[0]
     run_d128(dev0, np.random.default_rng(1204), args.contexts)
     run_d512(dev0, np.random.default_rng(12512))

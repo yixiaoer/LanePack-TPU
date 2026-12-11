@@ -10,10 +10,14 @@ Provides:
   - `build_vechash_kv_v2_decompressor`: Bit-exact streaming v2 KV decompressor.
   - `build_lanepack_flash_decode_v2`: Dual-MXU `LanePack-Attention` v2 (`D = 128`, in-register `VecHash` + `F12 v2`).
   - `build_lanepack_flash_decode_v2_d512`: Dual-MXU `LanePack-Attention` v2 (`D = 512`, optional `return_lse=True`).
+  - `SafeCompressedKVv2`, `compress_kv_v2_safe`, `decompress_kv_v2_safe`, `flash_decode_v2_safe`:
+    Deterministic lossless wrappers with automatic enlarged-buffer retry and raw BF16 fallback on overflow.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+import numpy as np
 import jax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
@@ -1526,3 +1530,301 @@ def build_lanepack_flash_decode_v2_d512(
 
         return kernel(q_hbm, kv_comp, vh_hbm, off_meta, out_loc, out_val, bp_vec)
     return run
+
+
+@dataclass
+class SafeCompressedKVv2:
+    """Lossless container returned by `compress_kv_v2_safe`.
+
+    Guarantees zero silent data corruption under arbitrary outlier distributions:
+    either all triple-collision outliers fit within `max_ovf_task` (`is_fallback=False`,
+    100% bit-exact compressed stream), or the uncompressed BF16 tensor is retained
+    verbatim (`is_fallback=True`, 100% bit-exact fallback).
+    """
+
+    n_tasks_tc: int
+    n_chunks: int
+    subs_per_chunk: int
+    max_ovf_task: int
+    is_fallback: bool
+    overflow_detected: bool
+    retries_used: int
+    max_true_overflow: int
+    bp_kv: jax.Array
+    kv_comp: jax.Array | None = None
+    vh_hbm: jax.Array | None = None
+    off_meta: jax.Array | None = None
+    out_loc: jax.Array | None = None
+    out_val: jax.Array | None = None
+    raw_kv_bf16: jax.Array | None = None
+
+    @property
+    def nbytes(self) -> int:
+        if self.is_fallback:
+            assert self.raw_kv_bf16 is not None
+            return int(self.raw_kv_bf16.nbytes)
+        assert (
+            self.kv_comp is not None
+            and self.vh_hbm is not None
+            and self.off_meta is not None
+            and self.out_loc is not None
+            and self.out_val is not None
+        )
+        return int(
+            self.kv_comp.nbytes
+            + self.vh_hbm.nbytes
+            + self.off_meta.nbytes
+            + self.out_loc.nbytes
+            + self.out_val.nbytes
+        )
+
+
+_KV_SAFE_KERNEL_CACHE: dict[tuple, object] = {}
+
+
+def _get_cached_kv_v2_compressor(n_tasks_tc: int, n_chunks: int, subs_per_chunk: int, max_ovf_task: int):
+    key = ("enc", n_tasks_tc, n_chunks, subs_per_chunk, max_ovf_task)
+    fn = _KV_SAFE_KERNEL_CACHE.get(key)
+    if fn is None:
+        raw_fn = build_vechash_kv_v2_compressor(n_tasks_tc, n_chunks, subs_per_chunk, max_ovf_task=max_ovf_task)
+        fn = jax.jit(lambda x, bp: raw_fn(x, bp_kv=bp))
+        _KV_SAFE_KERNEL_CACHE[key] = fn
+    return fn
+
+
+def _get_cached_kv_v2_decompressor(n_tasks_tc: int, n_chunks: int, subs_per_chunk: int, max_ovf_task: int):
+    key = ("dec", n_tasks_tc, n_chunks, subs_per_chunk, max_ovf_task)
+    fn = _KV_SAFE_KERNEL_CACHE.get(key)
+    if fn is None:
+        raw_fn = build_vechash_kv_v2_decompressor(n_tasks_tc, n_chunks, subs_per_chunk, max_ovf_task=max_ovf_task)
+        fn = jax.jit(lambda c, vh, off, loc, val, bp: raw_fn(c, vh, off, loc, val, bp_kv=bp))
+        _KV_SAFE_KERNEL_CACHE[key] = fn
+    return fn
+
+
+def _get_cached_kv_v2_flash_decode(
+    d_head: int,
+    n_tasks_tc: int,
+    n_chunks: int,
+    subs_per_chunk: int,
+    max_ovf_task: int,
+    scale: float,
+    return_lse: bool,
+):
+    key = ("attn", d_head, n_tasks_tc, n_chunks, subs_per_chunk, max_ovf_task, float(scale), bool(return_lse))
+    fn = _KV_SAFE_KERNEL_CACHE.get(key)
+    if fn is None:
+        if d_head == 128:
+            if return_lse:
+                raise ValueError("return_lse=True is currently supported for d_head=512.")
+            raw_fn = build_lanepack_flash_decode_v2(
+                n_tasks_tc, n_chunks, subs_per_chunk, max_ovf_task=max_ovf_task, scale=scale
+            )
+        elif d_head == 512:
+            raw_fn = build_lanepack_flash_decode_v2_d512(
+                n_tasks_tc, n_chunks, subs_per_chunk, max_ovf_task=max_ovf_task, scale=scale, return_lse=return_lse
+            )
+        else:
+            raise ValueError(f"Unsupported head dimension d_head={d_head} (expected 128 or 512).")
+        fn = jax.jit(lambda q, c, vh, off, loc, val, bp: raw_fn(q, c, vh, off, loc, val, bp_kv=bp))
+        _KV_SAFE_KERNEL_CACHE[key] = fn
+    return fn
+
+
+def _get_cached_raw_fallback_attention(
+    d_head: int,
+    n_tasks_tc: int,
+    n_chunks: int,
+    subs_per_chunk: int,
+    scale: float,
+    return_lse: bool,
+):
+    """Exact chunked online-softmax attention over raw BF16 KV chunks when overflow fallback is active."""
+    key = ("raw_attn", d_head, n_tasks_tc, n_chunks, subs_per_chunk, float(scale), bool(return_lse))
+    fn = _KV_SAFE_KERNEL_CACHE.get(key)
+    if fn is not None:
+        return fn
+
+    scale_f32 = jnp.float32(scale)
+
+    @jax.jit
+    def run_raw(q_hbm: jax.Array, kv_raw: jax.Array):
+        q_f32 = q_hbm.astype(jnp.float32)
+        m_init = jnp.full((2, n_tasks_tc, 16, 1), -1e30, dtype=jnp.float32)
+        l_init = jnp.zeros((2, n_tasks_tc, 16, 1), dtype=jnp.float32)
+        a_init = jnp.zeros((2, n_tasks_tc, 16, d_head), dtype=jnp.float32)
+
+        def chunk_step(ci, state):
+            m_i, l_i, a_i = state
+            kv_c = kv_raw[:, :, ci].reshape(2, n_tasks_tc, subs_per_chunk, 2, 4, 128, 128)
+            if d_head == 128:
+                k_c = kv_c[:, :, :, 0].transpose(0, 1, 2, 3, 5, 4).reshape(2, n_tasks_tc, subs_per_chunk * 512, 128)
+                v_c = kv_c[:, :, :, 1].reshape(2, n_tasks_tc, subs_per_chunk * 512, 128)
+            else:
+                k_c = kv_c[:, :, :, 0].transpose(0, 1, 2, 5, 3, 4).reshape(2, n_tasks_tc, subs_per_chunk * 128, 512)
+                v_c = kv_c[:, :, :, 1].transpose(0, 1, 2, 4, 3, 5).reshape(2, n_tasks_tc, subs_per_chunk * 128, 512)
+            s = jnp.einsum("ctqd,ctpd->ctqp", q_f32, k_c.astype(jnp.float32)) * scale_f32
+            m_blk = jnp.max(s, axis=-1, keepdims=True)
+            m_new = jnp.maximum(m_i, m_blk)
+            alpha = jnp.exp(m_i - m_new)
+            p = jnp.exp(s - m_new)
+            l_new = l_i * alpha + jnp.sum(p, axis=-1, keepdims=True)
+            p_bf = p.astype(jnp.bfloat16)
+            pv = jnp.einsum("ctqp,ctpd->ctqd", p_bf.astype(jnp.float32), v_c.astype(jnp.float32))
+            return (m_new, l_new, a_i * alpha + pv)
+
+        m_f, l_f, a_f = jax.lax.fori_loop(0, n_chunks, chunk_step, (m_init, l_init, a_init))
+        out_f32 = a_f / l_f
+        if return_lse:
+            lse = jnp.broadcast_to(m_f + jnp.log(l_f), (2, n_tasks_tc, 16, 128))
+            return out_f32, lse
+        return out_f32.astype(jnp.bfloat16)
+
+    _KV_SAFE_KERNEL_CACHE[key] = run_raw
+    return run_raw
+
+
+def compress_kv_v2_safe(
+    kv_raw: jax.Array,
+    base_exp_k: int | None = None,
+    base_exp_v: int | None = None,
+    *,
+    bp_kv: jax.Array | None = None,
+    max_ovf_task: int = 256,
+    max_retries: int = 2,
+    max_smem_ovf: int = 4096,
+    fallback_to_raw: bool = True,
+) -> SafeCompressedKVv2:
+    """Lossless online KV v2 compression with deterministic overflow retry and raw BF16 fallback.
+
+    Checks the kernel's `overflow_flag` after compression. If triple-collision overflow exceeds
+    `max_ovf_task`:
+      1. Retries up to `max_retries` times with an enlarged overflow buffer sized from the exact
+         observed `true_overflow_count`, provided it fits within `max_smem_ovf`.
+      2. If overflow still exceeds `max_smem_ovf` (or `max_retries` is exhausted):
+         - When `fallback_to_raw=True` (default): retains uncompressed `kv_raw` verbatim
+           (`is_fallback=True`), preserving 100% bit-exact lossless recovery.
+         - When `fallback_to_raw=False`: raises `RuntimeError` so truncated data is never consumed.
+    """
+    if kv_raw.ndim != 5 or kv_raw.shape[0] != 2 or kv_raw.shape[4] != 128 or kv_raw.shape[3] % 1024 != 0:
+        raise ValueError(
+            f"Expected kv_raw shape (2, n_tasks_tc, n_chunks, subs_per_chunk * 1024, 128), got {kv_raw.shape}"
+        )
+    _, n_tasks_tc, n_chunks, raw_rows, _ = kv_raw.shape
+    subs_per_chunk = raw_rows // 1024
+    bp_vec = _resolve_bp_kv(None, None, base_exp_k, base_exp_v, bp_kv)
+    if hasattr(kv_raw, "devices"):
+        devs = list(kv_raw.devices())
+        if len(devs) == 1:
+            bp_vec = jax.device_put(bp_vec, devs[0])
+
+    cur_ovf = ((int(max_ovf_task) + 127) // 128) * 128
+    max_smem_pad = ((int(max_smem_ovf) + 127) // 128) * 128
+    last_true_ovf = 0
+    retries_used = 0
+    overflow_detected = False
+
+    for attempt in range(max_retries + 1):
+        enc_fn = _get_cached_kv_v2_compressor(n_tasks_tc, n_chunks, subs_per_chunk, cur_ovf)
+        c2, vh2, off2, loc2, val2, cnt2 = enc_fn(kv_raw, bp_vec)
+        cnt_np = np.asarray(cnt2)
+        last_true_ovf = int(cnt_np[..., 0].max())
+        ovf_flag = int(cnt_np[..., 1].max())
+        if ovf_flag == 0:
+            return SafeCompressedKVv2(
+                n_tasks_tc=n_tasks_tc,
+                n_chunks=n_chunks,
+                subs_per_chunk=subs_per_chunk,
+                max_ovf_task=cur_ovf,
+                is_fallback=False,
+                overflow_detected=overflow_detected,
+                retries_used=retries_used,
+                max_true_overflow=last_true_ovf,
+                bp_kv=bp_vec,
+                kv_comp=c2,
+                vh_hbm=vh2,
+                off_meta=off2,
+                out_loc=loc2,
+                out_val=val2,
+                raw_kv_bf16=None,
+            )
+
+        overflow_detected = True
+        del c2, vh2, off2, loc2, val2, cnt2
+        needed_ovf = max(cur_ovf * 2, ((last_true_ovf + 127) // 128) * 128)
+        if attempt < max_retries and needed_ovf <= max_smem_pad:
+            cur_ovf = needed_ovf
+            retries_used += 1
+            continue
+        break
+
+    if not fallback_to_raw:
+        raise RuntimeError(
+            f"LanePack-KV v2 triple-collision overflow ({last_true_ovf} entries > max_smem_ovf={max_smem_pad}); "
+            "refusing to return truncated KV because fallback_to_raw=False."
+        )
+    return SafeCompressedKVv2(
+        n_tasks_tc=n_tasks_tc,
+        n_chunks=n_chunks,
+        subs_per_chunk=subs_per_chunk,
+        max_ovf_task=cur_ovf,
+        is_fallback=True,
+        overflow_detected=True,
+        retries_used=retries_used,
+        max_true_overflow=last_true_ovf,
+        bp_kv=bp_vec,
+        raw_kv_bf16=kv_raw,
+    )
+
+
+def decompress_kv_v2_safe(safe_kv: SafeCompressedKVv2) -> jax.Array:
+    """Bit-exact decompression for `SafeCompressedKVv2` (returns verbatim BF16 on fallback)."""
+    if safe_kv.is_fallback:
+        assert safe_kv.raw_kv_bf16 is not None
+        return safe_kv.raw_kv_bf16
+    dec_fn = _get_cached_kv_v2_decompressor(
+        safe_kv.n_tasks_tc, safe_kv.n_chunks, safe_kv.subs_per_chunk, safe_kv.max_ovf_task
+    )
+    return dec_fn(
+        safe_kv.kv_comp,
+        safe_kv.vh_hbm,
+        safe_kv.off_meta,
+        safe_kv.out_loc,
+        safe_kv.out_val,
+        safe_kv.bp_kv,
+    )
+
+
+def flash_decode_v2_safe(
+    q_hbm: jax.Array,
+    safe_kv: SafeCompressedKVv2,
+    *,
+    scale: float,
+    return_lse: bool = False,
+):
+    """Lossless FlashDecode over `SafeCompressedKVv2` (routes fallback caches to exact raw attention)."""
+    d_head = int(q_hbm.shape[-1])
+    if safe_kv.is_fallback:
+        assert safe_kv.raw_kv_bf16 is not None
+        raw_fn = _get_cached_raw_fallback_attention(
+            d_head, safe_kv.n_tasks_tc, safe_kv.n_chunks, safe_kv.subs_per_chunk, scale, return_lse
+        )
+        return raw_fn(q_hbm, safe_kv.raw_kv_bf16)
+    att_fn = _get_cached_kv_v2_flash_decode(
+        d_head,
+        safe_kv.n_tasks_tc,
+        safe_kv.n_chunks,
+        safe_kv.subs_per_chunk,
+        safe_kv.max_ovf_task,
+        scale,
+        return_lse,
+    )
+    return att_fn(
+        q_hbm,
+        safe_kv.kv_comp,
+        safe_kv.vh_hbm,
+        safe_kv.off_meta,
+        safe_kv.out_loc,
+        safe_kv.out_val,
+        safe_kv.bp_kv,
+    )

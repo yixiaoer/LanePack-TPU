@@ -403,8 +403,14 @@ def build_hz_online_encoder_tpu(n_blk_tc: int, variant: str = "hz224", max_w1: i
     def encode_tpu(w_bf16):
         w_u16 = jax.lax.bitcast_convert_type(w_bf16, jnp.uint16)
         exps = ((w_u16 >> jnp.uint16(7)) & jnp.uint16(0xFF)).astype(jnp.int32)
-        e_sub = exps[:, :, ::8, :]
-        h256 = jnp.bincount(e_sub.reshape(-1), length=256)
+        # Vectorized full [0..255] histogram (avoids slow scalar-scatter jnp.bincount on TPU)
+        e_sub = exps[:, :, ::16, ::4]
+        bins16 = jnp.arange(256, dtype=jnp.int32).reshape(16, 16)
+        h256 = jax.lax.fori_loop(
+            0, 16,
+            lambda g, acc: acc.at[g].set(jnp.sum(e_sub[..., None] == bins16[g], axis=(0, 1, 2, 3), dtype=jnp.int32)),
+            jnp.zeros((16, 16), dtype=jnp.int32),
+        ).reshape(256)
         cs = jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), jnp.cumsum(h256)])
         b16 = jnp.argmax(cs[16:] - cs[:-16]).astype(jnp.int32)
         b16_arr = jnp.broadcast_to(b16, (128,))
